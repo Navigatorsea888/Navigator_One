@@ -1,0 +1,29 @@
+{
+  "name": "navigator-one",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Navigator One - end-to-end international freight forwarding & logistics ERP",
+  "license": "UNLICENSED",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "npm run dev -w server",
+    "dev:web": "npm run dev -w web",
+    "build": "npm run build -w web",
+    "start": "npm run start -w server",
+    "seed": "npm run seed -w server",
+    "test": "npm run test -w server",
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w web",
+    "e2e": "playwright test -c e2e/playwright.config.ts"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "type": "module",
+  "devDependencies": {
+    "@playwright/test": "^1.65.2"
+  }
+}
