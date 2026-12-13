@@ -1,5 +1,6 @@
+import type { Condition } from '../../../shared/types.ts';
 import { F, act, child, defineEntity } from '../core/meta.ts';
-import { BASIS, DIRECTIONS, LOAD_TYPES, MODES, SERVICE_TYPES } from './common.ts';
+import { BASIS, DIRECTIONS, JOB_TITLES, LANGUAGES, LOAD_TYPES, MODES, SERVICE_CLASSES, SERVICE_TYPES } from './common.ts';
 
 defineEntity({
   key: 'lead', label: 'Lead', module: 'sales', title: ['name', 'company'], defaultSort: 'id:desc', statusField: 'status', board: true,
@@ -17,15 +18,132 @@ defineEntity({
   related: [{ label: 'Activities', entity: 'activity', fk: 'lead_id' }],
 });
 
+// ---------- prospects: companies we want as customers, until Finance has checked their credit ----------
+/** The credit check request must be complete when the branch demands it, and whenever Finance is asked to act. */
+const CREDIT_DETAILS: Condition[] = [{ field: 'credit_check_mandatory', in: [true] }, { field: 'notify_finance', in: [true] }];
+const FINANCE = { editModule: 'finance' };
+
+defineEntity({
+  key: 'prospect', label: 'Prospect', module: 'sales', title: ['name'], defaultSort: 'id:desc', statusField: 'status', lockedStatuses: ['Converted'],
+  numbering: { field: 'number', prefix: 'PRS' },
+  fields: [
+    F.ref('branch_id', 'branch', { required: true, default: '$branch', label: 'Company', filter: true, autofill: { credit_check_mandatory: 'credit_check_required' }, help: 'The business unit this prospect belongs to' }),
+    F.str('number', { readOnly: true, search: true, label: 'Prospect Number' }),
+    F.str('account_number', { readOnly: true, help: 'Given by Finance when the prospect becomes an account' }),
+    F.ref('owner_id', 'user', { default: '$user', filter: true, label: 'Owner (KAM)' }),
+    F.str('name', { required: true, search: true, span: 2, label: 'Prospect Name' }),
+    F.enum('status', ['Active', 'Credit Check Requested', 'Credit Declined', 'Converted'], { default: 'Active', readOnly: true, filter: true }),
+    F.date('last_activity_on', { readOnly: true, label: 'Date of Last Activity' }),
+    F.str('street', { required: true, span: 2 }), F.str('city', { required: true, search: true }), F.str('state', { label: 'State / Province' }),
+    F.str('postal_code'), F.ref('country_id', 'country', { required: true, filter: true }),
+    F.ref('currency_id', 'currency', { required: true, default: '$baseCurrency', clears: ['price_list_id'] }),
+    F.ref('price_list_id', 'price_list', { label: 'Pricelist', refFilter: { currency_id: '$currency_id' } }),
+    F.enum('language', LANGUAGES, { default: LANGUAGES[0] }),
+    F.str('phone', { required: true, label: 'Telephone Number' }), F.str('fax'), F.str('email', { label: 'Business Email', search: true }), F.str('website'),
+    F.enum('abc_code', ['A', 'B', 'C'], { required: true, label: 'ABC Code', filter: true, help: 'Your judgement of potential against risk: A is the best, C the weakest' }),
+    F.ref('segment_id', 'segment', { required: true, filter: true, clears: ['sub_segment_id'] }),
+    F.ref('sub_segment_id', 'sub_segment', { refFilter: { segment_id: '$segment_id' }, showIf: { field: 'segment_id', filled: true } }),
+    F.text('notes', { span: 4 }),
+    // filled in by the owner
+    F.str('registration_no', { label: 'Company Registration Number', requiredIf: CREDIT_DETAILS }),
+    F.money('requested_credit_limit', { requiredIf: CREDIT_DETAILS, help: "In the prospect's currency" }),
+    F.date('requested_limit_expiry', { label: 'Requested Limit Expiration', requiredIf: CREDIT_DETAILS }),
+    F.str('vat_no', { label: 'VAT Number', requiredIf: CREDIT_DETAILS }),
+    F.ref('finance_recipient_id', 'user', { label: 'Finance Recipient', refFilter: { credit_controller: true }, help: 'Who in Finance should do the check. Leave empty to ask every finance user.' }),
+    F.bool('notify_finance', { label: 'Notify Finance', help: 'Tick and save to ask Finance for a credit check and to convert this prospect into an account' }),
+    F.datetime('credit_requested_at', { readOnly: true, label: 'Requested On' }),
+    // filled in by Finance; everyone else sees these locked
+    F.str('credit_rating', FINANCE), F.money('obtained_credit_limit', { ...FINANCE, help: "In the prospect's currency" }),
+    F.date('obtained_limit_expiry', { ...FINANCE, label: 'Obtained Limit Expiration' }),
+    F.money('management_limit', { ...FINANCE, help: 'A limit set by management; it replaces the obtained limit on the account' }),
+    F.date('management_limit_expiry', { ...FINANCE, label: 'Management Limit Expiration' }),
+    F.bool('notify_kam', { ...FINANCE, label: 'Notify KAM', help: 'Tick and save to tell the owner that the results are in' }),
+    F.text('credit_remarks', { ...FINANCE, label: 'Finance Remarks', span: 2 }),
+    F.ref('organization_id', 'organization', { readOnly: true, label: 'Account' }),
+    // bookkeeping
+    F.bool('credit_check_mandatory', { hidden: true }), F.bool('ignore_duplicate', { hidden: true }),
+  ],
+  sections: [
+    { title: 'Prospect Summary', tab: 'Prospect', fields: ['branch_id', 'number', 'account_number', 'owner_id', 'name', 'status', 'last_activity_on'] },
+    { title: 'Address', tab: 'Prospect', fields: ['street', 'city', 'state', 'postal_code', 'country_id'] },
+    { title: 'Financial Information', tab: 'Prospect', fields: ['currency_id', 'price_list_id', 'language'] },
+    { title: 'Company Details', tab: 'Prospect', fields: ['phone', 'fax', 'email', 'website', 'abc_code', 'segment_id', 'sub_segment_id', 'notes'] },
+    { title: 'Credit Check Request', tab: 'Credit Check Details', fields: ['registration_no', 'vat_no', 'requested_credit_limit', 'requested_limit_expiry', 'finance_recipient_id', 'notify_finance', 'credit_requested_at'] },
+    { title: 'Credit Check Results', tab: 'Credit Check Details', fields: ['credit_rating', 'obtained_credit_limit', 'obtained_limit_expiry', 'notify_kam', 'management_limit', 'management_limit_expiry', 'credit_remarks', 'organization_id'] },
+  ],
+  list: ['number', 'name', 'city', 'country_id', 'abc_code', 'segment_id', 'status', 'owner_id', 'last_activity_on'],
+  views: [
+    { key: 'mine', label: 'My Prospects', filter: { owner_id: '$user' } },
+    { key: 'credit', label: 'Credit Check Requests', filter: { status: 'Credit Check Requested' } },
+    { key: 'converted', label: 'Converted to Accounts', filter: { status: 'Converted' } },
+  ],
+  actions: [
+    act('convert', 'Convert to Account', { from: ['Credit Check Requested'], to: 'Converted', module: 'finance', style: 'primary', confirm: 'Create a customer account from this prospect, with the credit limit entered in the results?' }),
+    act('decline', 'Decline Credit', { from: ['Credit Check Requested'], to: 'Credit Declined', module: 'finance', style: 'danger', confirm: 'Decline the credit request? The owner is told, with your remarks.' }),
+  ],
+  related: [
+    { label: 'Sales Visits', entity: 'activity', fk: 'prospect_id', defaults: { type: 'Visit' } },
+    { label: 'Contacts', entity: 'contact', fk: 'prospect_id' },
+    { label: 'Opportunities', entity: 'opportunity', fk: 'prospect_id' },
+  ],
+});
+
+defineEntity({
+  key: 'contact', label: 'Contact', module: 'sales', title: ['name'], defaultSort: 'name:asc',
+  fields: [
+    F.str('first_name', { required: true }), F.str('last_name', { required: true }), F.str('name', { readOnly: true, search: true, label: 'Full Name' }),
+    F.enum('job_title', JOB_TITLES, { filter: true }), F.bool('is_primary', { label: 'Primary Contact' }),
+    F.ref('prospect_id', 'prospect', { filter: true, autofill: { organization_id: 'organization_id' } }), F.ref('organization_id', 'organization', { filter: true, label: 'Account' }),
+    F.str('email', { label: 'Professional Email', search: true }), F.str('mobile', { label: 'Mobile Phone' }), F.str('phone', { label: 'Office Phone' }), F.text('notes', { span: 4 }),
+  ],
+  sections: [{ title: '', fields: ['first_name', 'last_name', 'job_title', 'is_primary', 'prospect_id', 'organization_id', 'email', 'mobile', 'phone', 'notes'] }],
+  list: ['name', 'job_title', 'prospect_id', 'organization_id', 'email', 'mobile', 'is_primary'],
+  quick: ['first_name', 'last_name', 'job_title', 'prospect_id', 'organization_id', 'email', 'mobile'],
+  related: [{ label: 'Opportunities', entity: 'opportunity', fk: 'contact_id' }],
+});
+
+// An opportunity raised on a prospect follows the full sales process, so it needs everything a bid is planned from.
+const ON_PROSPECT: Condition[] = [{ field: 'prospect_id', filled: true }];
 defineEntity({
   key: 'opportunity', label: 'Opportunity', plural: 'Opportunities', module: 'sales', title: ['title'], statusField: 'stage', board: true,
+  numbering: { field: 'number', prefix: 'OPP' },
   fields: [
-    F.str('title', { required: true, search: true, span: 2 }), F.ref('organization_id', 'organization', { search: true, filter: true, label: 'Customer' }),
-    F.ref('lead_id', 'lead'), F.enum('stage', ['Prospecting', 'Proposal', 'Negotiation', 'Won', 'Lost'], { required: true, default: 'Prospecting', filter: true }),
-    F.money('expected_revenue', { total: true }), F.int('probability', { label: 'Probability %', default: 25 }), F.date('expected_close'),
-    F.enum('mode', MODES), F.ref('owner_id', 'user', { default: '$user', filter: true }), F.text('notes', { span: 4 }),
+    F.str('number', { readOnly: true, search: true, label: 'Opportunity Number' }),
+    F.str('title', { required: true, search: true, span: 2, label: 'Opportunity Name' }),
+    F.enum('relation', ['New business relation', 'Existing business relation'], { label: 'Existing / New Business Relation', filter: true, help: 'Left empty, it follows the customer: new until the prospect is an account' }),
+    F.enum('bid_type', ['Bid for Bid', 'Bid for Work'], { filter: true, requiredIf: ON_PROSPECT, help: 'Bid for Bid: your customer is itself still bidding. Bid for Work: the work is theirs to award.' }),
+    F.enum('origin', ['Customer request', 'Tender', 'Sales visit', 'Referral', 'Website', 'Existing contract', 'Other']),
+    F.ref('prospect_id', 'prospect', { search: true, filter: true, clears: ['contact_id'], autofill: { organization_id: 'organization_id', currency_id: 'currency_id', price_list_id: 'price_list_id', segment_id: 'segment_id', sub_segment_id: 'sub_segment_id', language: 'language', branch_id: 'branch_id' } }),
+    F.ref('contact_id', 'contact', { label: 'Prospect Contact', requiredIf: ON_PROSPECT, quickCreate: true, refFilter: { prospect_id: '$prospect_id', organization_id: '$organization_id' } }),
+    F.ref('organization_id', 'organization', { search: true, filter: true, label: 'Customer', refFilter: { is_customer: true } }),
+    F.ref('lead_id', 'lead'),
+    F.enum('stage', ['Prospecting', 'Proposal', 'Negotiation', 'Won', 'Lost'], { required: true, default: 'Prospecting', filter: true, label: 'Sales Stage' }),
+    F.ref('owner_id', 'user', { default: '$user', filter: true }),
+    F.date('start_date', { requiredIf: ON_PROSPECT, label: 'Service Start Date' }), F.date('end_date', { requiredIf: ON_PROSPECT, label: 'Service End Date' }),
+    F.date('decision_date', { requiredIf: ON_PROSPECT, label: 'Est. Decision / Follow Up Date' }), F.date('expected_close'),
+    F.str('project', { label: 'Existing Project' }), F.str('work_location'),
+    F.str('execution_street', { requiredIf: ON_PROSPECT, span: 2 }), F.str('execution_city', { requiredIf: ON_PROSPECT }),
+    F.str('execution_state', { label: 'Execution State / Province' }), F.str('execution_postal_code'),
+    F.ref('currency_id', 'currency', { requiredIf: ON_PROSPECT, clears: ['price_list_id'] }),
+    F.ref('price_list_id', 'price_list', { requiredIf: ON_PROSPECT, refFilter: { currency_id: '$currency_id' } }),
+    F.money('expected_revenue', { total: true }), F.int('probability', { label: 'Probability %', default: 25 }), F.enum('mode', MODES),
+    F.ref('branch_id', 'branch', { default: '$branch', label: 'Company', requiredIf: ON_PROSPECT }),
+    F.enum('service_class', SERVICE_CLASSES, { label: 'Class', requiredIf: ON_PROSPECT, filter: true }),
+    F.ref('segment_id', 'segment', { requiredIf: ON_PROSPECT, filter: true, clears: ['sub_segment_id'] }),
+    F.ref('sub_segment_id', 'sub_segment', { requiredIf: ON_PROSPECT, refFilter: { segment_id: '$segment_id' } }),
+    F.enum('language', LANGUAGES, { requiredIf: ON_PROSPECT }),
+    F.text('notes', { span: 4 }),
   ],
-  list: ['title', 'organization_id', 'stage', 'expected_revenue', 'probability', 'expected_close', 'owner_id'],
+  sections: [
+    { title: 'Opportunity', fields: ['number', 'title', 'relation', 'bid_type', 'origin', 'stage', 'owner_id', 'prospect_id', 'contact_id', 'organization_id', 'lead_id'] },
+    { title: 'Dates and Place of Work', fields: ['start_date', 'end_date', 'decision_date', 'expected_close', 'project', 'work_location', 'execution_street', 'execution_city', 'execution_state', 'execution_postal_code'] },
+    { title: 'Value', fields: ['currency_id', 'price_list_id', 'expected_revenue', 'probability', 'mode'] },
+    { title: 'Customer Need', fields: ['branch_id', 'service_class', 'segment_id', 'sub_segment_id', 'language', 'notes'] },
+  ],
+  list: ['title', 'prospect_id', 'organization_id', 'bid_type', 'stage', 'expected_revenue', 'probability', 'decision_date', 'owner_id'],
+  quick: ['relation', 'bid_type', 'title', 'origin', 'start_date', 'end_date', 'prospect_id', 'contact_id', 'project', 'work_location', 'execution_street', 'execution_city', 'execution_state', 'execution_postal_code',
+    'currency_id', 'decision_date', 'price_list_id', 'stage', 'branch_id', 'service_class', 'segment_id', 'sub_segment_id', 'language'],
+  views: [{ key: 'mine', label: 'My Opportunities', filter: { owner_id: '$user' } }],
   related: [{ label: 'Activities', entity: 'activity', fk: 'opportunity_id' }],
 });
 
@@ -34,10 +152,11 @@ defineEntity({
   fields: [
     F.enum('type', ['Call', 'Email', 'Meeting', 'Visit', 'Follow-up', 'Note'], { required: true, default: 'Call', filter: true }),
     F.str('subject', { required: true, search: true, span: 2 }), F.datetime('due_at', { label: 'Due / Held At', default: '$now' }), F.bool('done', { filter: true }),
+    F.ref('prospect_id', 'prospect', { filter: true, autofill: { organization_id: 'organization_id' } }),
     F.ref('organization_id', 'organization', { filter: true }), F.ref('lead_id', 'lead'), F.ref('opportunity_id', 'opportunity'),
     F.ref('owner_id', 'user', { default: '$user', filter: true }), F.text('notes', { span: 4 }),
   ],
-  list: ['type', 'subject', 'organization_id', 'lead_id', 'due_at', 'done', 'owner_id'],
+  list: ['type', 'subject', 'prospect_id', 'organization_id', 'lead_id', 'due_at', 'done', 'owner_id'],
 });
 
 defineEntity({

@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api.ts';
-import { fmtCompact, fmtDate, fmtDateTime, fmtMoney, fmtNum, useApp } from '../lib.tsx';
+import { fmtCompact, fmtDate, fmtDateTime, fmtMoney, fmtNum, t, tv, todayStr, useApp } from '../lib.tsx';
 
 // Colour-blind-safe categorical palette, validated against the white chart surface.
 const C = { SEA: '#2F5FA6', AIR: '#0B96C9', LAND: '#CC7A1E', revenue: '#2F5FA6', cost: '#CC7A1E' };
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const monthLabel = (m: string) => `${MONTHS[Number(m.slice(5, 7)) - 1]} ${m.slice(2, 4)}`;
+const monthLabel = (m: string) => `${t(MONTHS[Number(m.slice(5, 7)) - 1])} ${m.slice(2, 4)}`;
 
 interface Series { key: string; label: string; color: string }
 interface Tip { x: number; y: number; title: string; lines: string[] }
@@ -78,12 +78,12 @@ export function Dashboard() {
   const [d, setD] = useState<any>(null);
   const [error, setError] = useState('');
   useEffect(() => { let live = true; api.get('/api/dashboard').then((r) => { if (live) setD(r); }).catch((err) => { if (live) setError(err.message); }); return () => { live = false; }; }, []);
-  const cur = meta.company.base_currency;
+  const cur = d?.currency || meta.company.base_currency;
   const hour = new Date().getHours();
   if (error) return <div className="alert error" role="alert">{error}</div>;
-  if (!d) return <div className="loading">Loading…</div>;
-  const modeSeries: Series[] = [{ key: 'SEA', label: 'Sea', color: C.SEA }, { key: 'AIR', label: 'Air', color: C.AIR }, { key: 'LAND', label: 'Land', color: C.LAND }];
-  const moneySeries: Series[] = [{ key: 'revenue', label: 'Revenue', color: C.revenue }, { key: 'cost', label: 'Cost', color: C.cost }];
+  if (!d) return <div className="loading">{t('Loading…')}</div>;
+  const modeSeries: Series[] = [{ key: 'SEA', label: t('Sea'), color: C.SEA }, { key: 'AIR', label: t('Air'), color: C.AIR }, { key: 'LAND', label: t('Land'), color: C.LAND }];
+  const moneySeries: Series[] = [{ key: 'revenue', label: t('Revenue'), color: C.revenue }, { key: 'cost', label: t('Cost'), color: C.cost }];
   const statusMax = Math.max(1, ...(d.charts.statusMix ?? []).map((s: any) => s.c));
   const order = ['Draft', 'Booked', 'In Transit', 'Arrived', 'Delivered'];
   const statusMix = [...(d.charts.statusMix ?? [])].sort((a: any, b: any) => order.indexOf(a.status) - order.indexOf(b.status));
@@ -93,18 +93,18 @@ export function Dashboard() {
       {rows.length === 0 ? <div className="empty" style={{ padding: 24 }}>{empty}</div> : <ul className="list">{rows.map((r) => <li key={r.id}>{render(r)}</li>)}</ul>}
     </section>
   );
-  const shipRow = (r: any) => <Link to={`/e/shipment/${r.id}`}><span><span className="mono">{r.number}</span> {r.place && <span className="muted">{r.place}</span>}</span><span>{r.date ? fmtDate(r.date) : 'No date'}</span><small>{[r.customer, r.status].filter(Boolean).join(' · ')}</small></Link>;
+  const shipRow = (r: any) => <Link to={`/e/shipment/${r.id}`}><span><span className="mono">{r.number}</span> {r.place && <span className="muted">{r.place}</span>}</span><span>{r.date ? fmtDate(r.date) : t('No date')}</span><small>{[r.customer, tv(r.status)].filter(Boolean).join(' · ')}</small></Link>;
 
   return (
     <>
-      <div className="pagehead"><h1>{hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening'}, {meta.user.name.split(' ')[0]}</h1><span className="muted">{fmtDate(new Date().toISOString())}</span></div>
+      <div className="pagehead"><h1>{(hour < 12 ? t('Good morning, {0}') : hour < 17 ? t('Good afternoon, {0}') : t('Good evening, {0}')).replace('{0}', () => meta.user.name.split(' ')[0])}</h1><span className="muted">{d.entity ? `${d.entity} · ` : ''}{fmtDate(todayStr())}</span></div>
       {d.kpis.length > 0 && (
         <div className="kpis">
           {d.kpis.map((k: any) => (
             <Link key={k.label} to={k.to ?? '/'} className="kpi" title={k.format === 'money' ? `${cur} ${fmtMoney(k.value)}` : undefined}>
-              <div className="k">{k.label}{k.format === 'money' && cur ? ` (${cur})` : ''}</div>
+              <div className="k">{tv(k.label)}{k.format === 'money' && cur ? ` (${cur})` : ''}</div>
               <div className="v">{k.format === 'money' ? fmtCompact(Number(k.value) || 0) : fmtNum(k.value ?? 0)}</div>
-              {k.hint && <div className={`h${k.tone === 'warn' ? ' warn' : ''}`}>{k.hint}</div>}
+              {k.hint && <div className={`h${k.tone === 'warn' ? ' warn' : ''}`}>{tv(k.hint)}</div>}
             </Link>
           ))}
         </div>
@@ -112,38 +112,38 @@ export function Dashboard() {
       <div className="dash">
         {d.charts.revenueTrend && (
           <section className="panel">
-            <h2>Revenue and cost by month</h2><div className="sub">Posted journals, last 6 months, {cur}</div>
+            <h2>{t('Revenue and cost by month')}</h2><div className="sub">{t('Posted journals, last 6 months, {0}').replace('{0}', cur ?? '')}</div>
             <Legend series={moneySeries} />
-            <BarChart label="Revenue and cost by month" data={d.charts.revenueTrend} series={moneySeries} fmt={fmtCompact} tipExtra={(r) => [`Profit: ${fmtCompact(r.profit)}`]} />
+            <BarChart label={t('Revenue and cost by month')} data={d.charts.revenueTrend} series={moneySeries} fmt={fmtCompact} tipExtra={(r) => [`${t('Profit')}: ${fmtCompact(r.profit)}`]} />
           </section>
         )}
         {d.charts.shipmentsByMode && (
           <section className="panel">
-            <h2>New shipments by mode</h2><div className="sub">Jobs opened per month, last 6 months</div>
+            <h2>{t('New shipments by mode')}</h2><div className="sub">{t('Jobs opened per month, last 6 months')}</div>
             <Legend series={modeSeries} />
-            <BarChart label="New shipments by mode" data={d.charts.shipmentsByMode} series={modeSeries} stacked whole fmt={(v) => String(Math.round(v))} tipExtra={(r) => [`Total: ${r.SEA + r.AIR + r.LAND}`]} />
+            <BarChart label={t('New shipments by mode')} data={d.charts.shipmentsByMode} series={modeSeries} stacked whole fmt={(v) => String(Math.round(v))} tipExtra={(r) => [`${t('Total')}: ${r.SEA + r.AIR + r.LAND}`]} />
           </section>
         )}
         {d.charts.statusMix && (
           <section className="panel third">
-            <h2>Open shipments by status</h2><div className="sub">Excludes closed and cancelled jobs</div>
+            <h2>{t('Open shipments by status')}</h2><div className="sub">{t('Excludes closed and cancelled jobs')}</div>
             <div style={{ padding: '8px 0 12px' }}>
-              {statusMix.length === 0 ? <div className="empty" style={{ padding: 24 }}>No open shipments.</div> : statusMix.map((s: any) => (
-                <Link key={s.status} to={`/e/shipment?f.status=${encodeURIComponent(s.status)}`} className="hbar" style={{ color: 'inherit' }} title={`${s.c} ${s.status}`}>
-                  <span>{s.status}</span><span className="rail"><span className="fill" style={{ width: `${(s.c / statusMax) * 100}%` }} /></span><span className="right mono">{s.c}</span>
+              {statusMix.length === 0 ? <div className="empty" style={{ padding: 24 }}>{t('No open shipments.')}</div> : statusMix.map((s: any) => (
+                <Link key={s.status} to={`/e/shipment?f.status=${encodeURIComponent(s.status)}`} className="hbar" style={{ color: 'inherit' }} title={`${s.c} ${tv(s.status)}`}>
+                  <span>{tv(s.status)}</span><span className="rail"><span className="fill" style={{ width: `${(s.c / statusMax) * 100}%` }} /></span><span className="right mono">{s.c}</span>
                 </Link>
               ))}
             </div>
           </section>
         )}
-        {list('Departing in 14 days', 'Draft and booked jobs by ETD', d.lists.departures, shipRow, 'Nothing is due to depart.')}
-        {list(meta.user.is_portal ? 'Shipments on the way' : 'Arriving in 14 days', meta.user.is_portal ? 'By expected arrival' : 'In-transit jobs by ETA', d.lists.arrivals, shipRow, 'Nothing is due to arrive.')}
-        {list('My open tasks', 'Assigned to you, earliest first', d.lists.tasks, (r) => <Link to={`/e/task/${r.id}`}><span>{r.title}</span><span>{r.date ? fmtDate(r.date) : ''}</span><small>{[r.number, r.priority].filter(Boolean).join(' · ')}</small></Link>, 'You have no open tasks.')}
-        {list('Recent activity', 'Latest changes across the system', d.lists.activity, (r) => (meta.entities[r.entity] && r.record_id && !meta.entities[r.entity].isChild
+        {list(t('Departing in 14 days'), t('Draft and booked jobs by ETD'), d.lists.departures, shipRow, t('Nothing is due to depart.'))}
+        {list(meta.user.is_portal ? t('Shipments on the way') : t('Arriving in 14 days'), meta.user.is_portal ? t('By expected arrival') : t('In-transit jobs by ETA'), d.lists.arrivals, shipRow, t('Nothing is due to arrive.'))}
+        {list(t('My open tasks'), t('Assigned to you, earliest first'), d.lists.tasks, (r) => <Link to={`/e/task/${r.id}`}><span>{r.title}</span><span>{r.date ? fmtDate(r.date) : ''}</span><small>{[r.number, tv(r.priority)].filter(Boolean).join(' · ')}</small></Link>, t('You have no open tasks.'))}
+        {list(t('Recent activity'), t('Latest changes across the system'), d.lists.activity, (r) => (meta.entities[r.entity] && r.record_id && !meta.entities[r.entity].isChild
           ? <Link to={`/e/${r.entity}/${r.record_id}`}><span>{r.summary}</span><span /><small>{r.user_name} · {fmtDateTime(r.at)}</small></Link>
-          : <div><span>{r.summary}</span><span /><small>{r.user_name} · {fmtDateTime(r.at)}</small></div>), 'No activity yet.')}
+          : <div><span>{r.summary}</span><span /><small>{r.user_name} · {fmtDateTime(r.at)}</small></div>), t('No activity yet.'))}
       </div>
-      {d.kpis.length === 0 && Object.keys(d.lists).length === 0 && <div className="empty"><strong>Welcome to {meta.company.name}</strong>Use the menu on the left to get started.</div>}
+      {d.kpis.length === 0 && Object.keys(d.lists).length === 0 && <div className="empty"><strong>{t('Welcome to {0}').replace('{0}', () => meta.company.name)}</strong>{t('Use the menu on the left to get started.')}</div>}
     </>
   );
 }

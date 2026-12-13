@@ -1,0 +1,21 @@
+# Only what the container needs is sent to Vercel.
+.git
+.env
+.env.*
+node_modules
+dist
+data
+video
+docs
+e2e
+scripts
+test-results
+playwright-report
+server/test
+.gstack
+.claude
+*.log
+*.mp4
+*.mov
+*.pdf
+WhatsApp*

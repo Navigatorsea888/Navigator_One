@@ -8,3 +8,11 @@ playwright-report/
 .DS_Store
 .gstack/
 video/build/
+
+# recordings and other personal media dropped into the project folder
+/WhatsApp*
+/*.mp4
+/*.mov
+.vercel
+.env*
+!.env.example

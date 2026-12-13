@@ -4,6 +4,7 @@ import { chargeableWeight, validContainerNo } from '../src/modules/common.ts';
 import { hashPassword, verifyPassword } from '../src/core/auth.ts';
 import { coerce } from '../src/core/crud.ts';
 import { r2 } from '../src/core/errors.ts';
+import { sslFor, zoneCommands } from '../src/db/adapter.ts';
 
 describe('formula evaluator', () => {
   it('does arithmetic with precedence and parentheses', () => {
@@ -80,5 +81,37 @@ describe('core', () => {
     expect(() => coerce(f('number'), 'abc')).toThrow();
     expect(() => coerce(f('enum', { options: ['A', 'B'] }), 'C')).toThrow();
     expect(() => coerce(f('ref'), '1; DROP TABLE users')).toThrow();
+  });
+});
+
+describe('database TLS setting', () => {
+  it('leaves a plain local connection unencrypted', () => {
+    expect(sslFor('postgres://u:p@127.0.0.1:5432/db', '', '').ssl).toBe(false);
+  });
+  it('encrypts hosted Supabase connections without being asked', () => {
+    const r = sslFor('postgresql://postgres.abc:pw@aws-0-ap-south-1.pooler.supabase.com:5432/postgres', '', '');
+    expect(r.ssl).toEqual({ rejectUnauthorized: false });
+  });
+  it('follows sslmode from the URL and removes it', () => {
+    expect(sslFor('postgres://u:p@db.example.com/db?sslmode=require', '', '')).toEqual({ url: 'postgres://u:p@db.example.com/db', ssl: { rejectUnauthorized: false } });
+    expect(sslFor('postgres://u:p@db.example.com/db?sslmode=verify-full', '', '').ssl).toEqual({ rejectUnauthorized: true });
+    expect(sslFor('postgres://u:p@abc.supabase.co/db?sslmode=disable', '', '').ssl).toBe(false);
+  });
+  it('lets DATABASE_SSL override the URL and rejects unknown values', () => {
+    expect(sslFor('postgres://u:p@db.example.com/db?sslmode=disable', 'verify', '').ssl).toEqual({ rejectUnauthorized: true });
+    expect(() => sslFor('postgres://u:p@db.example.com/db', 'maybe', '')).toThrow();
+  });
+});
+
+describe('time zone of the database session', () => {
+  it('tries the current name before the old one Node reports, and ends with the plain distance from UTC', () => {
+    const before = process.env.TZ;
+    try {
+      process.env.TZ = 'Asia/Kolkata';
+      expect(zoneCommands()[0]).toBe("SET TIME ZONE 'Asia/Kolkata'");
+      expect(zoneCommands().at(-1)).toBe("SET TIME ZONE INTERVAL '+05:30' HOUR TO MINUTE");
+      process.env.TZ = 'America/St_Johns';
+      expect(zoneCommands().at(-1)).toMatch(/INTERVAL '-0[23]:30'/);
+    } finally { if (before === undefined) delete process.env.TZ; else process.env.TZ = before; }
   });
 });

@@ -1,5 +1,5 @@
 // Transport, customs brokerage and warehouse entities.
-import { bad } from '../core/errors.ts';
+import { bad, today } from '../core/errors.ts';
 import { F, act, child, defineEntity } from '../core/meta.ts';
 import { MODES } from './common.ts';
 
@@ -70,7 +70,9 @@ defineEntity({
     F.num('ex_rate', { label: 'Customs Exchange Rate', default: 1 }), F.str('commercial_invoice_no'), F.date('commercial_invoice_date'),
     F.money('assessable_total', { agg: { child: 'lines', expr: 'assessable_value' }, label: 'Assessable Value (Base)' }),
     F.money('duty_total', { agg: { child: 'lines', expr: 'duty_amount' }, label: 'Customs Duty' }), F.money('tax_total', { agg: { child: 'lines', expr: 'tax_amount' }, label: 'Import Tax (VAT / GST)' }),
-    F.money('total_payable', { formula: 'duty_total + tax_total', total: true }),
+    F.money('sws_total', { agg: { child: 'lines', expr: 'sws_amount' }, label: 'Social Welfare Surcharge' }), F.money('cess_total', { agg: { child: 'lines', expr: 'cess_amount' }, label: 'Cess' }),
+    F.money('total_payable', { formula: 'duty_total + sws_total + tax_total + cess_total', total: true }),
+    F.money('drawback_total', { agg: { child: 'lines', expr: 'drawback_amount' }, label: 'Drawback Claim' }), F.money('rodtep_total', { agg: { child: 'lines', expr: 'rodtep_amount' }, label: 'RoDTEP Claim' }),
     F.str('payment_ref', { label: 'Duty Payment Ref.' }), F.date('duty_paid_date', { readOnly: true }), F.date('cleared_date', { readOnly: true }), F.text('remarks', { span: 4 }),
   ],
   children: [child('lines', 'customs_line', 'declaration_id', 'Items')],
@@ -89,8 +91,8 @@ defineEntity({
         if (!rec.children.lines.length) throw bad('Add at least one item before filing');
         if (!rec.declaration_no) throw bad('Enter the declaration number issued by customs before marking as filed');
       },
-      async pay_duty(ctx, rec) { await ctx.db.query(`UPDATE customs_declaration SET duty_paid_date = current_date WHERE id = $1`, [rec.id]); },
-      async clear(ctx, rec) { await ctx.db.query(`UPDATE customs_declaration SET cleared_date = current_date WHERE id = $1`, [rec.id]); },
+      async pay_duty(ctx, rec) { await ctx.db.query(`UPDATE customs_declaration SET duty_paid_date = $2 WHERE id = $1`, [rec.id, today()]); },
+      async clear(ctx, rec) { await ctx.db.query(`UPDATE customs_declaration SET cleared_date = $2 WHERE id = $1`, [rec.id, today()]); },
     },
   },
 });
@@ -98,11 +100,18 @@ defineEntity({
   key: 'customs_line', label: 'Customs Item', module: 'customs', isChild: true, title: ['description'],
   fields: [
     F.ref('declaration_id', 'customs_declaration'),
-    F.ref('commodity_id', 'commodity', { label: 'HS Code', width: 220, autofill: { description: 'name', duty_rate: 'duty_rate' } }), F.str('description', { required: true, width: 220 }),
+    F.ref('item_id', 'customs_item', { label: 'Item (master)', width: 200, autofill: { commodity_id: 'commodity_id', description: 'description', unit: 'unit', unit_value: 'unit_value', duty_rate: 'duty_rate', sws_rate: 'sws_rate', tax_rate: 'tax_rate', cess_rate: 'cess_rate', drawback_rate: 'drawback_rate', rodtep_rate: 'rodtep_rate', notification_no: 'notification_no', origin_country_id: 'origin_country_id', sw_info: 'sw_info' }, help: 'Pick a saved item to fill the whole line' }),
+    F.ref('commodity_id', 'commodity', { label: 'HS Code', width: 220, autofill: { description: 'name', duty_rate: 'duty_rate', sws_rate: 'sws_rate', tax_rate: 'igst_rate', cess_rate: 'cess_rate', drawback_rate: 'drawback_rate', rodtep_rate: 'rodtep_rate', notification_no: 'duty_notification' } }), F.str('description', { required: true, width: 220 }),
     F.num('qty', { required: true, default: 1, width: 80 }), F.str('unit', { default: 'PCS', width: 70 }), F.num('unit_value', { required: true, label: 'Unit Value (FC)', width: 120 }),
     F.money('assessable_value', { formula: 'qty * unit_value * parent.ex_rate', label: 'Assessable (Base)', width: 130 }),
     F.num('duty_rate', { label: 'Duty %', width: 80 }), F.money('duty_amount', { formula: 'round(assessable_value * duty_rate / 100, 2)', label: 'Duty', width: 110 }),
-    F.num('tax_rate', { label: 'Tax %', width: 80 }), F.money('tax_amount', { formula: 'round((assessable_value + duty_amount) * tax_rate / 100, 2)', label: 'Tax', width: 110 }),
+    F.num('sws_rate', { label: 'SWS %', width: 70, help: 'Social welfare surcharge, a percentage of the duty' }), F.money('sws_amount', { formula: 'round(duty_amount * sws_rate / 100, 2)', label: 'SWS', width: 100 }),
+    F.num('tax_rate', { label: 'Tax / IGST %', width: 90 }), F.money('tax_amount', { formula: 'round((assessable_value + duty_amount + sws_amount) * tax_rate / 100, 2)', label: 'Tax / IGST', width: 110 }),
+    F.num('cess_rate', { label: 'Cess %', width: 70 }), F.money('cess_amount', { formula: 'round((assessable_value + duty_amount + sws_amount) * cess_rate / 100, 2)', label: 'Cess', width: 100 }),
+    F.num('drawback_rate', { label: 'Drawback %', width: 90, help: 'Exports' }), F.money('drawback_amount', { formula: 'round(assessable_value * drawback_rate / 100, 2)', label: 'Drawback', width: 100 }),
+    F.num('rodtep_rate', { label: 'RoDTEP %', width: 90, help: 'Exports' }), F.money('rodtep_amount', { formula: 'round(assessable_value * rodtep_rate / 100, 2)', label: 'RoDTEP', width: 100 }),
+    F.str('notification_no', { label: 'Notification / Sl. No.', width: 150 }), F.str('fta_notification', { label: 'FTA Notification', width: 140 }), F.ref('origin_country_id', 'country', { label: 'Origin', width: 130 }),
+    F.str('sw_info', { label: 'Single Window / Statement', width: 200, help: 'PGA and statement codes for the single window' }),
   ],
 });
 

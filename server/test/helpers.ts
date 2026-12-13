@@ -2,7 +2,8 @@ import type { FastifyInstance } from 'fastify';
 import crypto from 'node:crypto';
 import pg from 'pg';
 import { buildApp } from '../src/app.ts';
-import { resetCompanyCache } from '../src/core/crud.ts';
+import { resetCaches } from '../src/core/crud.ts';
+import { runEnsures } from '../src/core/registry.ts';
 import { openDb, type Db } from '../src/db/adapter.ts';
 import { migrate } from '../src/db/migrate.ts';
 import { seedDemo } from '../src/seed/demo.ts';
@@ -19,6 +20,19 @@ export interface Api {
   /** create and expect 201 */
   create(entity: string, body: any): Promise<any>;
   action(entity: string, id: number, action: string, body?: any): Promise<any>;
+}
+
+/**
+ * Makes the app believe today is this day (the time of day stays real). For tests whose expected figures were worked
+ * out for one calendar: call it before makeApp. The database keeps its own clock.
+ */
+export function pinDay(day: string) {
+  const Real = globalThis.Date, now = new Real();
+  const shift = Real.UTC(...(day.split('-').map(Number).map((x, i) => (i === 1 ? x - 1 : x)) as [number, number, number])) - Real.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  globalThis.Date = class extends Real {
+    constructor(...args: any[]) { if (args.length) super(...(args as [any])); else super(Real.now() + shift); }
+    static now() { return Real.now() + shift; }
+  } as DateConstructor;
 }
 
 /**
@@ -39,10 +53,11 @@ async function freshServerDatabase(): Promise<string | undefined> {
 }
 
 export async function makeApp(opts: { demo?: boolean } = {}): Promise<{ app: FastifyInstance; db: Db }> {
-  resetCompanyCache();
+  resetCaches();
   const db = await openDb({ url: await freshServerDatabase() });
   await migrate(db);
   await seedReference(db);
+  await runEnsures(db);
   if (opts.demo) await seedDemo(db);
   const app = await buildApp(db);
   return { app, db };

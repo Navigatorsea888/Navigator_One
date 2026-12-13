@@ -7,50 +7,101 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { APP_NAME } from '../../shared/brand.ts';
-import type { MetaResponse, NavGroup, SessionUser } from '../../shared/types.ts';
+import { moduleLevel, type MetaResponse, type NavGroup, type SessionUser } from '../../shared/types.ts';
 import { config } from './config.ts';
-import { assertStrongPassword, checkThrottle, clearFailures, hashPassword, login, logout, noteFailure, revokeOtherSessions, userFromToken, verifyPassword } from './core/auth.ts';
-import { LEVEL, assertPerm, audit, createRecord, deleteRecord, getCompany, getRecord, listRecords, lookup, permLevel, runAction, updateRecord } from './core/crud.ts';
+import { assertPasswordPolicy, checkThrottle, clearFailures, hashPassword, login, logout, noteFailure, revokeOtherSessions, userFromToken, verifyPassword } from './core/auth.ts';
+import { LEVEL, assertPerm, audit, veilChanges, createRecord, customFields, deleteRecord, getCompany, getRecord, listRecords, lookup, permLevel, runAction, updateRecord } from './core/crud.ts';
+import { booksOf, reportingCurrency } from './core/books.ts';
 import { AppError, bad, forbidden, notFound } from './core/errors.ts';
+import { dropFile, getFile, putFile } from './core/files.ts';
+import { allBoards, board, navAdditions, routeAdditions, toneAdditions } from './core/registry.ts';
 import { allEntities, clientMeta, entity, hasEntity, type Ctx, type Entity } from './core/meta.ts';
 import type { Db } from './db/adapter.ts';
+import { LANGS, wordsFor } from './i18n.ts';
 import './modules/index.ts';
 import { renderDocument } from './print/documents.ts';
+import { exportMaker } from './print/exports.ts';
+import { accountingExport } from './services/accounts-ext.service.ts';
+import { aiOn, analyze, capture, chat, enquiryFromEmail, type Upload } from './services/ai.ts';
+import { customsStatus } from './services/customs-ext.service.ts';
+import { trackingEvent } from './services/freight-ext.service.ts';
+import { channels, deliverQueued } from './services/messaging.ts';
+import { openApi } from './services/openapi.ts';
 import { jobProfit } from './services/operations.service.ts';
+import { inbox, markRead } from './services/notify.ts';
 import { dashboard, listReports, runReport } from './services/reports.ts';
 import { quoteFromRates, searchRates } from './services/sales.service.ts';
+import { signPdf, signingOn } from './services/sign.ts';
 
 const COOKIE = 'navigator_one_session';
 declare module 'fastify' { interface FastifyRequest { ctx: Ctx } }
 
 const NAV: { label: string; icon: string; module: string; items: [label: string, path: string, entity?: string][] }[] = [
-  { label: 'Sales & CRM', icon: 'handshake', module: 'sales', items: [['Leads', '/e/lead', 'lead'], ['Opportunities', '/e/opportunity', 'opportunity'], ['Activities', '/e/activity', 'activity'], ['Enquiries', '/e/enquiry', 'enquiry'], ['Rate Finder', '/rates', 'freight_rate'], ['Freight Rates', '/e/freight_rate', 'freight_rate'], ['Quotations', '/e/quotation', 'quotation']] },
-  { label: 'Operations', icon: 'ship', module: 'operations', items: [['All Shipments', '/e/shipment', 'shipment'], ['Sea Export', '/e/shipment?view=sea-export', 'shipment'], ['Sea Import', '/e/shipment?view=sea-import', 'shipment'], ['Air Export', '/e/shipment?view=air-export', 'shipment'], ['Air Import', '/e/shipment?view=air-import', 'shipment'], ['Land Freight', '/e/shipment?view=land', 'shipment'], ['Consolidations', '/e/consolidation', 'consolidation'], ['Tasks', '/e/task', 'task']] },
+  { label: 'Sales & CRM', icon: 'handshake', module: 'sales', items: [['Prospects', '/e/prospect?view=mine', 'prospect'], ['Contacts', '/e/contact', 'contact'], ['Leads', '/e/lead', 'lead'], ['Opportunities', '/e/opportunity', 'opportunity'], ['Activities', '/e/activity', 'activity'], ['Call Log', '/e/activity?view=calls', 'activity'], ['Email Campaigns', '/e/campaign', 'campaign'], ['Enquiries', '/e/enquiry', 'enquiry'], ['Rate Requests', '/e/rate_request', 'rate_request'], ['Rate Finder', '/rates', 'freight_rate'], ['Freight Rates', '/e/freight_rate', 'freight_rate'], ['Contracts', '/e/contract', 'contract'], ['Quotations', '/e/quotation', 'quotation']] },
+  { label: 'Operations', icon: 'ship', module: 'operations', items: [['All Shipments', '/e/shipment', 'shipment'], ['Sea Export', '/e/shipment?view=sea-export', 'shipment'], ['Sea Import', '/e/shipment?view=sea-import', 'shipment'], ['Air Export', '/e/shipment?view=air-export', 'shipment'], ['Air Import', '/e/shipment?view=air-import', 'shipment'], ['Land Freight', '/e/shipment?view=land', 'shipment'], ['Cross Trade', '/e/shipment?view=cross-trade', 'shipment'], ['Project & Special Cargo', '/e/shipment?view=special', 'shipment'], ['Consolidations', '/e/consolidation', 'consolidation'], ['Payment Indents', '/e/payment_indent', 'payment_indent'], ['Tasks', '/e/task', 'task']] },
   { label: 'Transport', icon: 'truck', module: 'transport', items: [['Transport Orders', '/e/transport_order', 'transport_order'], ['Vehicles', '/e/vehicle', 'vehicle'], ['Drivers', '/e/driver', 'driver']] },
-  { label: 'Customs', icon: 'stamp', module: 'customs', items: [['Declarations', '/e/customs_declaration', 'customs_declaration']] },
+  { label: 'Customs', icon: 'stamp', module: 'customs', items: [['All Declarations', '/e/customs_declaration', 'customs_declaration'], ['Shipping Bills', '/e/customs_declaration?view=sb', 'customs_declaration'], ['Bills of Entry', '/e/customs_declaration?view=be', 'customs_declaration'], ['SEZ', '/e/customs_declaration?view=sez', 'customs_declaration'], ['Item Master', '/e/customs_item', 'customs_item'], ['Customs Exchange Rates', '/e/customs_exchange_rate', 'customs_exchange_rate'], ['Notifications', '/e/customs_notification', 'customs_notification']] },
   { label: 'Warehouse', icon: 'warehouse', module: 'warehouse', items: [['Goods Receipts', '/e/wh_receipt', 'wh_receipt'], ['Dispatches', '/e/wh_dispatch', 'wh_dispatch'], ['Stock Adjustments', '/e/wh_adjustment', 'wh_adjustment'], ['Stock on Hand', '/reports/stock_on_hand', 'stock_ledger'], ['Stock Movements', '/e/stock_ledger', 'stock_ledger'], ['Items', '/e/wh_item', 'wh_item'], ['Locations', '/e/wh_location', 'wh_location'], ['Warehouses', '/e/warehouse', 'warehouse']] },
-  { label: 'Finance', icon: 'landmark', module: 'finance', items: [['Customer Invoices', '/e/invoice?view=ar', 'invoice'], ['Vendor Bills', '/e/invoice?view=ap', 'invoice'], ['Credit Notes', '/e/invoice?view=cn', 'invoice'], ['Debit Notes', '/e/invoice?view=dn', 'invoice'], ['Receipts', '/e/payment?view=receipts', 'payment'], ['Payments', '/e/payment?view=payments', 'payment'], ['Journals', '/e/journal', 'journal'], ['Chart of Accounts', '/e/account', 'account'], ['Purchase Orders', '/e/purchase_order', 'purchase_order'], ['Fixed Assets', '/e/asset', 'asset']] },
+  { label: 'Finance', icon: 'landmark', module: 'finance', items: [['Customer Invoices', '/e/invoice?view=ar', 'invoice'], ['Vendor Bills', '/e/invoice?view=ap', 'invoice'], ['Credit Notes', '/e/invoice?view=cn', 'invoice'], ['Debit Notes', '/e/invoice?view=dn', 'invoice'], ['Credit Checks', '/e/prospect?view=credit', 'prospect'], ['Receipts', '/e/payment?view=receipts', 'payment'], ['Payments', '/e/payment?view=payments', 'payment'], ['Payment Indents', '/e/payment_indent?view=pending', 'payment_indent'], ['Cash Vouchers', '/e/cash_voucher', 'cash_voucher'], ['Remittances', '/e/remittance', 'remittance'], ['Journals', '/e/journal', 'journal'], ['Chart of Accounts', '/e/account', 'account'], ['Purchase Orders', '/e/purchase_order', 'purchase_order'], ['Fixed Assets', '/e/asset', 'asset']] },
   { label: 'HR', icon: 'users', module: 'hr', items: [['Employees', '/e/employee', 'employee'], ['Departments', '/e/department', 'department'], ['Leave Requests', '/e/leave_request', 'leave_request'], ['Expense Claims', '/e/expense_claim', 'expense_claim']] },
-  { label: 'Masters', icon: 'database', module: 'masters', items: [['Organizations', '/e/organization', 'organization'], ['Customers', '/e/organization?view=customers', 'organization'], ['Vendors', '/e/organization?view=vendors', 'organization'], ['Agents', '/e/organization?view=agents', 'organization'], ['Ports & Airports', '/e/port', 'port'], ['Carriers', '/e/carrier', 'carrier'], ['Vessels', '/e/vessel', 'vessel'], ['Charge Codes', '/e/charge_code', 'charge_code'], ['Tax Codes', '/e/tax_code', 'tax_code'], ['Currencies', '/e/currency', 'currency'], ['Exchange Rates', '/e/exchange_rate', 'exchange_rate'], ['Container Types', '/e/container_type', 'container_type'], ['Package Types', '/e/package_type', 'package_type'], ['Commodities (HS)', '/e/commodity', 'commodity'], ['Incoterms', '/e/incoterm', 'incoterm'], ['Countries', '/e/country', 'country']] },
-  { label: 'Administration', icon: 'settings', module: 'admin', items: [['Company Settings', '/e/company/1', 'company'], ['Branches', '/e/branch', 'branch'], ['Users', '/e/user', 'user'], ['Roles & Permissions', '/e/role', 'role'], ['Audit Log', '/e/audit_log', 'audit_log']] },
+  { label: 'Masters', icon: 'database', module: 'masters', items: [['Organizations', '/e/organization', 'organization'], ['Customers', '/e/organization?view=customers', 'organization'], ['Vendors', '/e/organization?view=vendors', 'organization'], ['Agents', '/e/organization?view=agents', 'organization'], ['Ports & Airports', '/e/port', 'port'], ['Carriers', '/e/carrier', 'carrier'], ['Vessels', '/e/vessel', 'vessel'], ['Segments', '/e/segment', 'segment'], ['Sub Segments', '/e/sub_segment', 'sub_segment'], ['Price Lists', '/e/price_list', 'price_list'], ['Charge Codes', '/e/charge_code', 'charge_code'], ['Tax Codes', '/e/tax_code', 'tax_code'], ['Currencies', '/e/currency', 'currency'], ['Exchange Rates', '/e/exchange_rate', 'exchange_rate'], ['Container Types', '/e/container_type', 'container_type'], ['Package Types', '/e/package_type', 'package_type'], ['Commodities (HS)', '/e/commodity', 'commodity'], ['Incoterms', '/e/incoterm', 'incoterm'], ['Countries', '/e/country', 'country']] },
+  { label: 'Tools', icon: 'wrench', module: 'reports', items: [['Assistant', '/assistant'], ['Enquiry from Email', '/enquiry-from-email', 'enquiry'], ['Report Builder', '/e/custom_report', 'custom_report']] },
+  { label: 'Administration', icon: 'settings', module: 'admin', items: [['Company Settings', '/e/company/1', 'company'], ['Branches', '/e/branch', 'branch'], ['Users', '/e/user', 'user'], ['Roles & Permissions', '/e/role', 'role'], ['Custom Fields', '/e/custom_field', 'custom_field'], ['Automation Rules', '/e/automation_rule', 'automation_rule'], ['Translations', '/e/translation', 'translation'], ['Integrations', '/integrations', 'webhook'], ['API Keys', '/e/api_key', 'api_key'], ['Webhooks', '/e/webhook', 'webhook'], ['Outbox', '/e/message', 'message'], ['Audit Log', '/e/audit_log', 'audit_log']] },
 ];
 const PORTAL_NAV: NavGroup[] = [{ label: 'My Account', icon: 'ship', module: 'portal', items: [{ label: 'My Shipments', path: '/e/shipment' }, { label: 'Quotations', path: '/e/quotation' }, { label: 'Invoices', path: '/e/invoice' }, { label: 'Enquiries', path: '/e/enquiry' }] }];
 
+/** The menu with what the modules added to it (core/registry.ts addNav). Worked out once: modules are loaded before the first request. */
+let fullNav: typeof NAV | null = null;
+function menu(): typeof NAV {
+  if (fullNav) return fullNav;
+  const groups = NAV.map((g) => ({ ...g, items: [...g.items] }));
+  for (const add of navAdditions()) {
+    let g = groups.find((x) => x.label === add.group);
+    if (!g) {
+      g = { label: add.group, icon: add.icon ?? 'folder', module: add.module ?? 'admin', items: [] };
+      const at = add.after ? groups.findIndex((x) => x.label === add.after) : -1;
+      groups.splice(at >= 0 ? at + 1 : Math.max(groups.findIndex((x) => x.label === 'Masters'), 0), 0, g);
+    }
+    g.items.push(...add.items);
+  }
+  // one order for the whole menu, whichever departments are installed: the work first, then money, people, records, set-up.
+  // A group this list does not know stays next to the group it was put after.
+  const rank = new Map<string, number>();
+  let last = -1;
+  groups.forEach((g, i) => { const at = MENU_ORDER.indexOf(g.label); last = at >= 0 ? at : last + 0.001 * (i + 1); rank.set(g.label, last); });
+  groups.sort((x, y) => rank.get(x.label)! - rank.get(y.label)!);
+  return (fullNav = groups);
+}
+const MENU_ORDER = ['Sales & CRM', 'Operations', 'Road & Rail', 'Transport', 'Customs', 'Compliance', 'Warehouse', 'Finance', 'Finance Control', 'HR', 'Payroll', 'HSSE', 'Documents', 'Support', 'Masters', 'Tools', 'Administration'];
+/** Every label of the menus (staff and customer portal), for the language packs. */
+export const menuLabels = (): string[] => [...menu().flatMap((g) => [g.label, ...g.items.map((i) => i[0])]), ...PORTAL_NAV.flatMap((g) => [g.label, ...g.items.map((i) => i.label)])];
+/** An entry is shown to those who may read its object; `@module` asks for read access to a module instead. */
+const maySee = (user: SessionUser, e?: string) => !e || (e.startsWith('@') ? moduleLevel(user.permissions, e.slice(1)) >= LEVEL.read : hasEntity(e) && permLevel(user, entity(e)) >= LEVEL.read);
 function navFor(user: SessionUser): NavGroup[] {
-  if (user.is_portal) return PORTAL_NAV;
-  return NAV.map((g) => ({
+  if (user.is_portal) return [...PORTAL_NAV, ...navAdditions().filter((a) => a.module === 'portal').map((a) => ({ label: a.group, icon: a.icon ?? 'ship', module: 'portal', items: a.items.map(([label, p]) => ({ label, path: p })) }))];
+  return menu().filter((g) => g.module !== 'portal').map((g) => ({
     label: g.label, icon: g.icon, module: g.module,
-    items: g.items.filter(([, , e]) => !e || permLevel(user, entity(e)) >= LEVEL.read).map(([label, p]) => ({ label, path: p })),
+    items: g.items.filter(([, , e]) => maySee(user, e)).map(([label, p]) => ({ label, path: p })),
   })).filter((g) => g.items.length);
 }
 
 async function metaFor(db: Db, user: SessionUser): Promise<MetaResponse> {
   const entities: MetaResponse['entities'] = {};
   for (const e of allEntities()) {
-    if (user.is_portal ? permLevel(user, e) >= LEVEL.read || e.isChild : true) entities[e.key] = clientMeta(e, user.is_portal);
+    if (user.is_portal ? permLevel(user, e) >= LEVEL.read || e.isChild : true) entities[e.key] = clientMeta(e, user.is_portal, !!user.hide_costs);
+    if (!user.is_portal && !e.isChild) { const extra = await customFields(db, e.key); if (extra.length) entities[e.key] = { ...entities[e.key], custom: extra }; }
   }
   const c = await getCompany(db);
-  return { entities, nav: navFor(user), user, company: { name: c.name ?? 'Navigator Sea Land', base_currency: c.base_currency ?? '', base_currency_id: c.base_currency_id ?? null } };
+  const mine = await db.one(`SELECT language FROM users WHERE id = $1`, [user.id]);
+  const lang = LANGS.includes(mine?.language) ? mine.language : LANGS[0];
+  const on = channels();
+  const books = await booksOf(db, user.branch_id); // amounts default to the currency of the user's own legal entity
+  return {
+    entities, nav: navFor(user), user,
+    company: { name: c.name ?? 'Navigator Sea Land', base_currency: books.base_currency || c.base_currency || '', base_currency_id: books.base_currency_id ?? c.base_currency_id ?? null, entity: books.name, reporting_currency: (await reportingCurrency(db)).code },
+    tones: toneAdditions(),
+    features: { ai: aiOn(), email: on.email, sms: on.sms, sign: signingOn() }, lang, languages: LANGS, words: await wordsFor(db, lang),
+  };
 }
 
 const intParam = (v: any, what = 'id'): number => { const x = Number(v); if (!Number.isInteger(x) || x <= 0) throw bad(`Invalid ${what}`); return x; };
@@ -89,11 +140,10 @@ function parseCsv(text: string): string[][] {
 const trackHits = new Map<string, { n: number; until: number }>();
 const MAX_IMPORT_ROWS = 5000;
 
-export async function buildApp(db: Db, opts: { logger?: boolean } = {}): Promise<FastifyInstance> {
+export async function buildApp(db: Db, opts: { logger?: boolean; jobs?: () => Promise<void> } = {}): Promise<FastifyInstance> {
   const app = Fastify({ logger: opts.logger ? { level: 'info' } : false, bodyLimit: 5 * 1024 * 1024, trustProxy: config.trustProxy });
   await app.register(cookie);
   await app.register(multipart, { limits: { fileSize: config.maxUploadBytes, files: 1 } });
-  const uploadDir = path.join(config.dataDir, 'uploads');
 
   app.setErrorHandler((err: any, req, reply) => {
     if (err instanceof AppError) return reply.status(err.status).send({ error: err.message, details: err.details });
@@ -108,9 +158,12 @@ export async function buildApp(db: Db, opts: { logger?: boolean } = {}): Promise
     // decide on the matched route, not the raw URL, so an encoded path cannot slip past the check
     const url = req.routeOptions?.url ?? '';
     if (!url.startsWith('/api/') || url === '/api/auth/login' || url === '/api/health' || url.startsWith('/api/public/')) return;
-    const user = await userFromToken(db, token(req));
+    const user = await userFromToken(db, token(req), req.ip);
     if (!user) throw new AppError(401, 'Please sign in');
     req.ctx = { db, user };
+    if ((user.must_setup_2fa || user.must_change_password) && !url.startsWith('/api/auth/')) {
+      throw new AppError(403, user.must_change_password ? 'Change your password to continue' : 'Set up two-step sign-in to continue', { account_step: user.must_change_password ? 'password' : '2fa' });
+    }
   });
   app.addHook('onSend', async (req, reply) => {
     reply.header('X-Content-Type-Options', 'nosniff');
@@ -121,15 +174,29 @@ export async function buildApp(db: Db, opts: { logger?: boolean } = {}): Promise
 
   app.get('/api/health', async () => ({ ok: true, app: APP_NAME, db: db.kind }));
 
+  // The hourly work, started from outside: for hosts that stop the server when nobody uses it, where its own timers do not run.
+  app.get('/api/public/run-jobs', async (req) => {
+    const want = `Bearer ${config.cronSecret}`, got = String(req.headers.authorization ?? '');
+    if (!config.cronSecret || !opts.jobs || got.length !== want.length || !crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want))) throw notFound('Endpoint');
+    await opts.jobs();
+    return { ok: true };
+  });
+
   // ---------- auth ----------
   app.post('/api/auth/login', async (req, reply) => {
-    const { email, password } = (req.body ?? {}) as any;
-    const { token: tk, user } = await login(db, email, password, req.ip);
+    const { email, password, code } = (req.body ?? {}) as any;
+    const { token: tk, user } = await login(db, email, password, req.ip, typeof code === 'string' || typeof code === 'number' ? String(code) : undefined);
     reply.setCookie(COOKIE, tk, { httpOnly: true, sameSite: 'lax', secure: config.secureCookies, path: '/', maxAge: config.sessionHours * 3600 });
     return { user, token: tk };
   });
   app.post('/api/auth/logout', async (req, reply) => { await logout(db, token(req)); reply.clearCookie(COOKIE, { path: '/' }); return { ok: true }; });
   app.get('/api/auth/me', async (req) => metaFor(db, req.ctx.user));
+  app.post('/api/auth/language', async (req) => {
+    const language = (req.body as any)?.language;
+    if (!LANGS.includes(language)) throw bad('Unknown language');
+    await db.query(`UPDATE users SET language = $1 WHERE id = $2`, [language, req.ctx.user.id]);
+    return { ok: true };
+  });
   app.post('/api/auth/password', async (req) => {
     const { current, next } = (req.body ?? {}) as any;
     const key = `pw|${req.ctx.user.id}`;
@@ -137,8 +204,9 @@ export async function buildApp(db: Db, opts: { logger?: boolean } = {}): Promise
     const row = await db.one(`SELECT password_hash FROM users WHERE id = $1`, [req.ctx.user.id]);
     if (typeof current !== 'string' || current.length > 1024 || !verifyPassword(current, row?.password_hash)) { noteFailure(key); throw bad('Your current password is incorrect'); }
     clearFailures(key);
-    assertStrongPassword(next);
-    await db.query(`UPDATE users SET password_hash = $1, updated_at = now() WHERE id = $2`, [hashPassword(next), req.ctx.user.id]);
+    await assertPasswordPolicy(db, next);
+    if (verifyPassword(next, row?.password_hash)) throw bad('Choose a password different from the current one');
+    await db.query(`UPDATE users SET password_hash = $1, password_changed_at = now(), must_change_password = false, updated_at = now() WHERE id = $2`, [hashPassword(next), req.ctx.user.id]);
     await revokeOtherSessions(db, req.ctx.user.id, token(req)); // every other device has to sign in again
     return { ok: true };
   });
@@ -151,7 +219,7 @@ export async function buildApp(db: Db, opts: { logger?: boolean } = {}): Promise
     if (q.format === 'csv') {
       const { rows } = await listRecords(req.ctx, key, { ...listQuery(q), page: 1, size: 20000, maxSize: 20000 });
       const cols = (e.list ?? e.fields.map((f) => f.name)).map((nm) => e.fields.find((f) => f.name === nm)).filter((f) => f && rows.length ? true : !!f) as Entity['fields'];
-      const visible = cols.filter((f) => !f.secret && !(f.internal && req.ctx.user.is_portal));
+      const visible = cols.filter((f) => !f.secret && !(f.internal && req.ctx.user.is_portal) && !(f.cost && req.ctx.user.hide_costs));
       const lines = [visible.map((f) => csvCell(f.label)).join(',')];
       for (const r of rows) lines.push(visible.map((f) => csvCell(f.type === 'ref' ? r[f.name + '__label'] : r[f.name])).join(','));
       reply.header('Content-Type', 'text/csv; charset=utf-8').header('Content-Disposition', `attachment; filename="${e.plural.replace(/[^\w]+/g, '_')}.csv"`);
@@ -174,7 +242,29 @@ export async function buildApp(db: Db, opts: { logger?: boolean } = {}): Promise
     const { entity: key, id } = req.params as any; apiEntity(key);
     if (req.ctx.user.is_portal) throw forbidden();
     await getRecord(req.ctx, key, intParam(id), { children: false });
-    return (await db.query(`SELECT id, at, user_name, action, summary, changes FROM audit_log WHERE entity = $1 AND record_id = $2 ORDER BY id DESC LIMIT 200`, [key, intParam(id)])).rows;
+    const rows = (await db.query(`SELECT id, at, user_name, action, summary, changes FROM audit_log WHERE entity = $1 AND record_id = $2 ORDER BY id DESC LIMIT 200`, [key, intParam(id)])).rows;
+    for (const r of rows) r.changes = veilChanges(req.ctx, key, r.changes);
+    return rows;
+  });
+  // the same change to many records at once; each record is saved on its own, so one that is refused does not stop the rest
+  app.post('/api/e/:entity/bulk', async (req) => {
+    const { entity: key } = req.params as any;
+    const e = apiEntity(key);
+    assertPerm(req.ctx, e, LEVEL.write, 'edit');
+    if (req.ctx.user.is_portal || e.readOnly || e.singleton) throw forbidden();
+    const { ids, values, custom } = (req.body ?? {}) as any;
+    if (!Array.isArray(ids) || !ids.length || ids.length > 500) throw bad('Choose between 1 and 500 records');
+    if (!values || typeof values !== 'object' || Array.isArray(values) || (!Object.keys(values).length && !custom)) throw bad('Nothing to change');
+    for (const k of Object.keys(values)) {
+      const f = e.fields.find((x) => x.name === k);
+      if (!f || f.secret || f.readOnly || f.formula || f.agg || k === e.statusField) throw bad(`"${k}" cannot be changed in bulk`);
+    }
+    let updated = 0; const errors: { id: number; error: string }[] = [];
+    for (const raw of ids) {
+      const id = intParam(raw);
+      try { await updateRecord(req.ctx, key, id, { ...values, ...(custom ? { custom } : {}) }); updated++; } catch (err: any) { if (!(err instanceof AppError)) throw err; errors.push({ id, error: err.message }); }
+    }
+    return { updated, failed: errors.length, errors: errors.slice(0, 100) };
   });
   app.post('/api/e/:entity/import', async (req) => {
     const { entity: key } = req.params as any;
@@ -231,9 +321,7 @@ export async function buildApp(db: Db, opts: { logger?: boolean } = {}): Promise
     if (!file) throw bad('No file was uploaded');
     const buf: Buffer = await file.toBuffer();
     if (!buf.length) throw bad('The file is empty');
-    fs.mkdirSync(uploadDir, { recursive: true });
-    const stored = crypto.randomUUID();
-    fs.writeFileSync(path.join(uploadDir, stored), buf);
+    const stored = await putFile('uploads', buf);
     const filename = path.basename(String(file.filename || 'file')).replace(/[^\w.\- ()]/g, '_').slice(0, 150);
     const r = await db.one(`INSERT INTO attachments (entity, record_id, filename, mime, size, path, category, uploaded_by, uploaded_by_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id, filename, mime, size, category, uploaded_by_name, created_at, customer_visible`,
       [q.entity, intParam(q.id), filename, String(file.mimetype || '').slice(0, 120), buf.length, stored, String(q.category || '').slice(0, 60) || null, req.ctx.user.id, req.ctx.user.name]);
@@ -259,10 +347,10 @@ export async function buildApp(db: Db, opts: { logger?: boolean } = {}): Promise
   });
   app.get('/api/attachments/:id/download', async (req, reply) => {
     const a = await attachment(req);
-    const p = path.join(uploadDir, path.basename(a.path));
-    if (!fs.existsSync(p)) throw notFound('File');
+    const data = await getFile('uploads', a.path);
+    if (!data) throw notFound('File');
     reply.header('Content-Type', 'application/octet-stream').header('Content-Disposition', `attachment; filename="${a.filename.replace(/"/g, '')}"`);
-    return fs.createReadStream(p);
+    return data;
   });
   app.delete('/api/attachments/:id', async (req) => {
     const a = await attachment(req);
@@ -270,17 +358,43 @@ export async function buildApp(db: Db, opts: { logger?: boolean } = {}): Promise
     assertPerm(req.ctx, e, LEVEL.write, 'remove files from');
     if (req.ctx.user.is_portal) throw forbidden();
     await db.query(`DELETE FROM attachments WHERE id = $1`, [a.id]);
-    fs.rmSync(path.join(uploadDir, path.basename(a.path)), { force: true });
+    await dropFile('uploads', a.path);
     await audit(req.ctx, e, a.record_id, 'detach', `Removed attachment ${a.filename}`);
     return { ok: true };
   });
+
+  // ---------- notifications (each user's own) ----------
+  app.get('/api/notifications', async (req) => inbox(req.ctx));
+  app.post('/api/notifications/read-all', async (req) => { await markRead(req.ctx); return inbox(req.ctx); });
+  app.post('/api/notifications/:id/read', async (req) => { await markRead(req.ctx, intParam((req.params as any).id)); return inbox(req.ctx); });
 
   // ---------- reports, dashboard, search ----------
   app.get('/api/reports', async (req) => listReports(req.ctx));
   app.get('/api/reports/:key', async (req) => runReport(req.ctx, (req.params as any).key, req.query as any));
   app.get('/api/dashboard', async (req) => dashboard(req.ctx));
+
+  // ---------- dashboards added by modules: tiles, bars and tables worked out on the server ----------
+  const mayOpen = (user: SessionUser, b: { module: string; entity?: string }) => !user.is_portal && (b.entity ? hasEntity(b.entity) && permLevel(user, entity(b.entity)) >= LEVEL.read : moduleLevel(user.permissions, b.module) >= LEVEL.read);
+  const boardParams = (b: NonNullable<ReturnType<typeof board>>) => (b.params ?? []).map((d) => ({ ...d, default: typeof d.default === 'function' ? d.default() : d.default }));
+  app.get('/api/boards', async (req) => allBoards().filter((b) => mayOpen(req.ctx.user, b)).map((b) => ({ key: b.key, label: b.label, description: b.description, module: b.module, params: boardParams(b) })));
+  app.get('/api/boards/:key', async (req) => {
+    const b = board((req.params as any).key);
+    if (!b) throw notFound('Dashboard');
+    if (!mayOpen(req.ctx.user, b)) throw forbidden('You do not have access to this dashboard');
+    const raw = req.query as Record<string, any>, params: Record<string, any> = {};
+    for (const d of boardParams(b)) {
+      let v: any = raw[d.name] ?? d.default ?? '';
+      if (typeof v !== 'string') throw bad(`${d.label} is invalid`);
+      if (d.type === 'date' && v && !/^\d{4}-\d{2}-\d{2}$/.test(v)) throw bad(`${d.label} must be a date`);
+      if (d.type === 'ref' && v) { v = Number(v); if (!Number.isInteger(v)) throw bad(`${d.label} is invalid`); }
+      if (d.type === 'enum' && v && !d.options!.includes(v)) throw bad(`${d.label} is invalid`);
+      params[d.name] = v || null;
+    }
+    if (req.ctx.user.data_scope && req.ctx.user.data_scope !== 'All' && (b.params ?? []).some((d) => d.name === 'entity_id')) params.entity_id = req.ctx.user.entity_id ?? -1;
+    return { key: b.key, label: b.label, description: b.description, params: boardParams(b), values: params, ...(await b.run(req.ctx, params)) };
+  });
   app.get('/api/shipments/:id/profit', async (req) => {
-    if (req.ctx.user.is_portal || permLevel(req.ctx.user, entity('invoice')) < LEVEL.read) throw forbidden();
+    if (req.ctx.user.is_portal || req.ctx.user.hide_costs || permLevel(req.ctx.user, entity('invoice')) < LEVEL.read) throw forbidden();
     return jobProfit(req.ctx, intParam((req.params as any).id));
   });
   app.get('/api/rates/search', async (req) => {
@@ -305,6 +419,7 @@ export async function buildApp(db: Db, opts: { logger?: boolean } = {}): Promise
       for (const r of cs.rows) out.push({ entity: 'shipment', id: r.id, title: `Container ${r.container_no}`, subtitle: `Shipment ${r.number}` });
     }
     await add('organization', (r) => [r.city, r.country_id__label].filter(Boolean).join(', '));
+    await add('prospect', (r) => [r.number, r.city, r.status].filter(Boolean).join(' · '));
     await add('quotation', (r) => [r.customer_id__label, r.status].filter(Boolean).join(' · '));
     await add('invoice', (r) => [r.type, r.party_id__label, r.status].filter(Boolean).join(' · '));
     return out.slice(0, 24);
@@ -316,9 +431,121 @@ export async function buildApp(db: Db, opts: { logger?: boolean } = {}): Promise
     const e = apiEntity(key);
     const d = e.docs?.find((x) => x.key === doc);
     if (!d || (req.ctx.user.is_portal && !d.portal)) throw notFound('Document'); // customers get only the documents meant for them
-    const html = await renderDocument(req.ctx, key, doc, intParam(id));
+    const own = e.fields.some((f) => f.name === 'branch_id') ? await db.one(`SELECT branch_id FROM ${e.table} WHERE id = $1`, [intParam(id)]) : null;
+    const html = await renderDocument({ ...req.ctx, printBranchId: own?.branch_id ?? null }, key, doc, intParam(id));
     reply.header('Content-Type', 'text/html; charset=utf-8').header('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'");
     return html;
+  });
+
+  // ---------- data files (EDI messages, filing data, accounting exports) ----------
+  app.get('/api/export/:entity/:doc/:id', async (req, reply) => {
+    const { entity: key, doc, id } = req.params as any;
+    const e = apiEntity(key);
+    const d = e.docs?.find((x) => x.key === doc && x.download);
+    const make = exportMaker(key, doc);
+    if (!d || !make || req.ctx.user.is_portal) throw notFound('Document');
+    await getRecord(req.ctx, key, intParam(id), { children: false }); // permission check
+    const file = await make(req.ctx, intParam(id));
+    reply.header('Content-Type', `${file.mime}; charset=utf-8`).header('Content-Disposition', `attachment; filename="${file.filename.replace(/[^\w.\-]/g, '_')}"`);
+    return file.body;
+  });
+
+  // ---------- connections to other systems ----------
+  app.get('/api/openapi.json', async (req) => openApi(req.ctx.user, config.publicUrl));
+  app.get('/api/integrations', async (req) => {
+    if (req.ctx.user.is_portal || permLevel(req.ctx.user, entity('webhook')) < LEVEL.read) throw forbidden();
+    const q = await db.one(`SELECT count(*) FILTER (WHERE status = 'Queued')::int AS queued, count(*) FILTER (WHERE status = 'Failed')::int AS failed, count(*) FILTER (WHERE status = 'Sent')::int AS sent FROM message`);
+    return { ...channels(), ai: aiOn(), ai_model: aiOn() ? config.aiModel || 'claude-opus-5-5' : null, sign: signingOn(), public_url: config.publicUrl, outbox: q };
+  });
+  app.post('/api/outbox/deliver', async (req) => {
+    if (req.ctx.user.is_portal || permLevel(req.ctx.user, entity('message')) < LEVEL.write) throw forbidden();
+    return deliverQueued(db, 200);
+  });
+
+  // events pushed by a carrier, a tracking provider or a customs filing bridge (they sign in with an API key)
+  app.post('/api/tracking-events', async (req) => {
+    if (req.ctx.user.is_portal) throw forbidden();
+    assertPerm(req.ctx, entity('shipment'), LEVEL.write, 'update');
+    return db.tx((tx) => trackingEvent({ ...req.ctx, db: tx }, req.body));
+  });
+  app.post('/api/customs-status', async (req) => {
+    if (req.ctx.user.is_portal) throw forbidden();
+    assertPerm(req.ctx, entity('customs_declaration'), LEVEL.write, 'update');
+    return db.tx((tx) => customsStatus({ ...req.ctx, db: tx }, req.body));
+  });
+  app.get('/api/accounting/export', async (req, reply) => {
+    if (req.ctx.user.is_portal || permLevel(req.ctx.user, entity('journal')) < LEVEL.read) throw forbidden();
+    const q = req.query as any;
+    const file = await accountingExport(req.ctx, String(q.format ?? 'tally'), q.from, q.to);
+    reply.header('Content-Type', `${file.mime}; charset=utf-8`).header('Content-Disposition', `attachment; filename="${file.filename}"`);
+    return file.body;
+  });
+
+  // ---------- reading documents, the assistant, signing ----------
+  const aiHits = new Map<number, { n: number; until: number }>();
+  const meter = (req: FastifyRequest) => {
+    if (req.ctx.user.is_portal) throw forbidden();
+    const now = Date.now(), hit = aiHits.get(req.ctx.user.id);
+    if (hit && hit.until > now) { if (++hit.n > 40) throw new AppError(429, 'That is a lot of requests in a short time. Wait a few minutes and try again.'); } else aiHits.set(req.ctx.user.id, { n: 1, until: now + 600_000 });
+  };
+  /** The file of a multipart request, or the text / stored attachment named in a JSON body. */
+  const handedIn = async (req: FastifyRequest): Promise<{ text?: string; file?: Upload; attachment?: any }> => {
+    if ((req as any).isMultipart?.()) {
+      const file = await (req as any).file();
+      if (!file) throw bad('No file was uploaded');
+      const data: Buffer = await file.toBuffer();
+      if (!data.length) throw bad('The file is empty');
+      return { file: { name: path.basename(String(file.filename || 'file')), mime: String(file.mimetype || ''), data } };
+    }
+    const body = (req.body ?? {}) as any;
+    if (body.attachment_id) {
+      const a = await attachment({ ...req, params: { id: body.attachment_id } } as any);
+      const data = await getFile('uploads', a.path);
+      if (!data) throw notFound('File');
+      return { attachment: a, file: { name: a.filename, mime: a.mime ?? '', data } };
+    }
+    if (typeof body.text !== 'string' || !body.text.trim()) throw bad('Paste some text or choose a file');
+    if (body.text.length > 200_000) throw bad('The text is too long. Paste the part that matters.');
+    return { text: body.text };
+  };
+  app.post('/api/capture/:entity', async (req) => {
+    const e = apiEntity((req.params as any).entity);
+    if (!e.capture) throw bad(`${e.plural} cannot be read from a document`);
+    assertPerm(req.ctx, e, LEVEL.write, 'create');
+    meter(req);
+    const { text, file } = await handedIn(req);
+    return capture(req.ctx, e.key, { text, file });
+  });
+  app.post('/api/ai/enquiry', async (req) => {
+    assertPerm(req.ctx, entity('enquiry'), LEVEL.write, 'create');
+    meter(req);
+    const body = (req.body ?? {}) as any;
+    if (typeof body.text !== 'string' || body.text.length > 100_000) throw bad('Paste the email or message from the customer');
+    return enquiryFromEmail(req.ctx, body.text, { askVendors: body.ask_vendors === true });
+  });
+  app.post('/api/ai/analyze', async (req) => {
+    meter(req);
+    const q = { ...(req.query as any), ...(((req as any).isMultipart?.() ? {} : req.body) as any) };
+    const { text, file, attachment: a } = await handedIn(req);
+    const about = a ? { entity: a.entity as string, recordId: a.record_id as number } : q.entity && q.id ? { entity: apiEntity(String(q.entity)).key, recordId: intParam(q.id) } : {};
+    return analyze(req.ctx, { text, file }, { ...about, question: typeof q.question === 'string' ? q.question : undefined });
+  });
+  app.post('/api/ai/chat', async (req) => { meter(req); return chat(req.ctx, ((req.body ?? {}) as any).messages); });
+  app.post('/api/attachments/:id/sign', async (req) => {
+    if (req.ctx.user.is_portal) throw forbidden();
+    const a = await attachment(req);
+    const e = entity(a.entity);
+    assertPerm(req.ctx, e, LEVEL.write, 'sign files of');
+    const file = await getFile('uploads', a.path);
+    if (!file) throw notFound('File');
+    const co = await getCompany(db);
+    const signed = await signPdf(file, { name: co.legal_name || co.name || APP_NAME, reason: `Signed by ${req.ctx.user.name}`, location: co.city ?? '', contact: co.email ?? '' });
+    const stored = await putFile('uploads', signed);
+    const filename = `${a.filename.replace(/\.pdf$/i, '').replace(/ \(signed\)$/i, '')} (signed).pdf`.slice(0, 150);
+    const r = await db.one(`INSERT INTO attachments (entity, record_id, filename, mime, size, path, category, uploaded_by, uploaded_by_name) VALUES ($1,$2,$3,'application/pdf',$4,$5,'Signed',$6,$7) RETURNING id, filename, mime, size, category, uploaded_by_name, created_at, customer_visible`,
+      [a.entity, a.record_id, filename, signed.length, stored, req.ctx.user.id, req.ctx.user.name]);
+    await audit(req.ctx, e, a.record_id, 'sign', `Digitally signed ${a.filename}`);
+    return r;
   });
 
   // ---------- public shipment tracking (no login) ----------
@@ -342,6 +569,9 @@ export async function buildApp(db: Db, opts: { logger?: boolean } = {}): Promise
     const milestones = (await db.query(`SELECT name, location, planned_date, actual_date FROM shipment_milestone WHERE shipment_id = $1 AND coalesce(is_public, true) ORDER BY id`, [id])).rows;
     return { ...pub, milestones };
   });
+
+  // routes of the modules (core/registry.ts addRoutes)
+  for (const add of routeAdditions()) add(app, db);
 
   app.all('/api/*', async () => { throw notFound('Endpoint'); });
 

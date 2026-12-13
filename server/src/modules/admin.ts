@@ -1,4 +1,5 @@
-import { assertStrongPassword, hashPassword } from '../core/auth.ts';
+import { LANGS } from '../i18n.ts';
+import { assertPasswordPolicy, hashPassword } from '../core/auth.ts';
 import { bad, conflict } from '../core/errors.ts';
 import { F, defineEntity } from '../core/meta.ts';
 
@@ -38,10 +39,27 @@ defineEntity({
 
 defineEntity({
   key: 'branch', label: 'Branch', plural: 'Branches', module: 'admin', title: ['code', 'name'], defaultSort: 'code:asc',
+  list: ['code', 'name', 'office_type', 'parent_branch_id', 'business_group', 'legal_name', 'city', 'country_id', 'active'],
+  hooks: {
+    async beforeSave(ctx, rec, existing) {
+      if (rec.parent_branch_id && existing && rec.parent_branch_id === existing.id) throw bad('An office cannot report to itself');
+      if (rec.office_type === 'Head Office') rec.parent_branch_id = null;
+      // one head office per legal entity (or for the company, when no separate entity is named)
+      if (rec.office_type === 'Head Office') {
+        const other = await ctx.db.one(`SELECT name FROM branch WHERE office_type = 'Head Office' AND coalesce(legal_name, '') = $1 AND id <> $2 LIMIT 1`, [rec.legal_name ?? '', existing?.id ?? 0]);
+        if (other) throw bad(`${other.name} is already the head office${rec.legal_name ? ` of ${rec.legal_name}` : ''}`);
+      }
+    },
+  },
   fields: [
     F.str('code', { required: true, unique: true }), F.str('name', { required: true, search: true }),
+    F.enum('office_type', ['Head Office', 'Branch Office'], { default: 'Branch Office', filter: true, label: 'Office Type' }),
+    F.ref('parent_branch_id', 'branch', { label: 'Reports To', help: 'The office this one reports to' }),
+    F.str('business_group', { label: 'Business Group', filter: false, help: 'Offices of one group are reported together' }),
+    F.str('legal_name', { label: 'Legal Entity Name', span: 2, help: 'Fill in when this office is a separate legal entity. Its name, address and tax number then head the documents printed for its records.' }),
     F.text('address', { span: 2 }), F.str('city'), F.ref('country_id', 'country'), F.str('phone'), F.str('email'),
     F.str('tax_id', { label: 'Tax Registration No.' }), F.bool('active', { default: true }),
+    F.bool('credit_check_required', { default: false, label: 'Credit Check Details Mandatory', help: 'New prospects of this branch cannot be saved without the credit check request details' }),
   ],
 });
 
@@ -70,13 +88,15 @@ defineEntity({
     F.str('password_hash', { secret: true }),
     F.ref('role_id', 'role', { required: true, filter: true }), F.ref('branch_id', 'branch', { filter: true }),
     F.ref('organization_id', 'organization', { label: 'Portal Organisation', help: 'Required for customer-portal users' }),
-    F.str('phone'), F.bool('active', { default: true }), F.datetime('last_login_at', { readOnly: true }),
+    F.str('phone'), F.bool('active', { default: true }), F.enum('language', LANGS, { default: 'English', help: 'The language of menus, buttons and field names for this user' }),
+    F.bool('credit_controller', { default: false, filter: true, label: 'Finance User (credit checks)', help: 'Can be chosen as the finance recipient of a credit check request' }),
+    F.datetime('last_login_at', { readOnly: true }),
   ],
   list: ['name', 'email', 'role_id', 'branch_id', 'active', 'last_login_at'],
   hooks: {
     async beforeSave(ctx, rec, existing) {
       rec.email = String(rec.email || '').toLowerCase();
-      if (rec.password) { assertStrongPassword(rec.password); rec.password_hash = hashPassword(rec.password); }
+      if (rec.password) { await assertPasswordPolicy(ctx.db, rec.password); rec.password_hash = hashPassword(rec.password); }
       rec.password = null;
       if (!rec.password_hash) throw bad('A password is required for new users');
       if (rec.role_id) {
@@ -92,7 +112,10 @@ defineEntity({
       }
     },
     beforeDelete(ctx, existing) { if (existing.id === ctx.user.id) throw bad('You cannot delete your own account'); },
-    async afterDelete(ctx, existing) { await ctx.db.query(`DELETE FROM sessions WHERE user_id = $1`, [existing.id]); },
+    async afterDelete(ctx, existing) {
+      await ctx.db.query(`DELETE FROM sessions WHERE user_id = $1`, [existing.id]);
+      await ctx.db.query(`DELETE FROM notifications WHERE user_id = $1`, [existing.id]);
+    },
   },
 });
 

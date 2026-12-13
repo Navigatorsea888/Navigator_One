@@ -36,6 +36,10 @@ export const r4 = (v: number): number => roundTo(v, 4);
 export const n = (v: any): number => { const x = typeof v === 'number' ? v : parseFloat(v); return Number.isFinite(x) ? x : 0; };
 /** Business date: the server's local date (set the TZ environment variable to the company's time zone). */
 export const today = (): string => todayStr();
+/** The calendar date of a moment where the server runs: the same clock as today(), not the UTC date. */
+export const dayOf = (d: Date): string => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+/** The same for a date and time as records hold it (ISO text). */
+export const dayOfStamp = (at: any): string => dayOf(new Date(at));
 export const addDays = (date: string, days: number): string => {
   const d = new Date(date + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + days); return d.toISOString().slice(0, 10);
 };

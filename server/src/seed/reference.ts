@@ -76,7 +76,93 @@ export const ROLES: [name: string, description: string, portal: boolean, perms: 
   }],
 ];
 
+/** Customer segments and what each divides into. Edit them under Masters. */
+const SEGMENTS: [segment: string, subSegments: string[]][] = [
+  ['Oil & Gas', ['Maintenance work', 'New build projects', 'Offshore', 'Others']],
+  ['Power & Energy', ['Thermal', 'Wind', 'Solar', 'Transmission & distribution', 'Others']],
+  ['Engineering & Projects', ['EPC contractors', 'Heavy machinery', 'Infrastructure', 'Others']],
+  ['Automotive', ['Vehicle manufacturers', 'Components', 'Aftermarket', 'Others']],
+  ['Textiles & Apparel', ['Garments', 'Home textiles', 'Yarn & fabric', 'Others']],
+  ['Pharma & Healthcare', ['Formulations', 'Bulk drugs', 'Medical devices', 'Others']],
+  ['Chemicals', ['Speciality chemicals', 'Petrochemicals', 'Dangerous goods', 'Others']],
+  ['FMCG & Retail', ['Food & beverages', 'Consumer goods', 'E-commerce', 'Others']],
+  ['Electronics', ['Consumer electronics', 'Components', 'Others']],
+];
+
+/**
+ * What the prospect and opportunity screens need, added once to any database, new or already in use:
+ * segments, a price list per main currency, and the finance staff who can receive credit check requests.
+ */
+async function ensureCrm(db: Db): Promise<void> {
+  if (await db.one(`SELECT 1 AS x FROM sequences WHERE key = 'setup:crm'`)) return;
+  await db.tx(async (tx) => {
+    if (!(await tx.one(`INSERT INTO sequences (key, value) VALUES ('setup:crm', 1) ON CONFLICT (key) DO NOTHING RETURNING key`))) return; // another server got there first
+    if (!(await tx.one(`SELECT 1 AS x FROM segment LIMIT 1`))) {
+      for (const [name, subs] of SEGMENTS) {
+        const seg = await tx.one(`INSERT INTO segment (name, active) VALUES ($1, true) RETURNING id`, [name]);
+        await bulk(tx, 'sub_segment', ['segment_id', 'name', 'active'], subs.map((s) => [seg.id, s, true]));
+      }
+    }
+    if (!(await tx.one(`SELECT 1 AS x FROM price_list LIMIT 1`))) {
+      const base = (await tx.one(`SELECT cur.code FROM company c JOIN currency cur ON cur.id = c.base_currency_id WHERE c.id = 1`))?.code;
+      const codes = [...new Set([base, 'USD', 'EUR', 'GBP', 'AED'].filter(Boolean))];
+      const rows = (await tx.query(`SELECT id, code FROM currency WHERE code = ANY($1)`, [codes])).rows;
+      await bulk(tx, 'price_list', ['code', 'name', 'currency_id', 'active'], codes.map((c) => rows.find((r) => r.code === c)).filter(Boolean).map((r) => [`PL-${r.code}`, `${r.code} Price List`, r.id, true]));
+    }
+    await tx.query(`UPDATE branch SET credit_check_required = false WHERE credit_check_required IS NULL`);
+    await tx.query(`UPDATE users SET credit_controller = false WHERE credit_controller IS NULL`);
+    // in a database already in use, the people with edit access to Finance become the ones a credit check can be sent to
+    await tx.query(
+      `UPDATE users u SET credit_controller = true FROM roles r
+        WHERE r.id = u.role_id AND NOT coalesce(r.is_portal, false) AND coalesce((r.permissions->>'finance')::int, 0) >= 2`);
+  });
+}
+
+/** Where each carrier shows the position of a container. Carriers move these pages now and then: edit them under Masters → Carriers. */
+const TRACKING: Record<string, string> = {
+  MAEU: 'https://www.maersk.com/tracking/{container}',
+  MSCU: 'https://www.msc.com/en/track-a-shipment?trackingNumber={container}',
+  CMDU: 'https://www.cma-cgm.com/ebusiness/tracking/search?SearchBy=Container&Reference={container}',
+  HLCU: 'https://www.hapag-lloyd.com/en/online-business/track/track-by-container-solution.html?container={container}',
+  ONEY: 'https://ecomm.one-line.com/one-ecom/manage-shipment/cargo-tracking?ctrack-field={container}&trakNoParam={container}',
+};
+
+/**
+ * What the outbox, custom reports, tracking links and customer alerts need, added once to any database, new or in use:
+ * report access for the standard roles, carrier tracking pages, and values for the switches that older records lack.
+ */
+async function ensurePlatform(db: Db): Promise<void> {
+  if (await db.one(`SELECT 1 AS x FROM sequences WHERE key = 'setup:platform'`)) return;
+  await db.tx(async (tx) => {
+    if (!(await tx.one(`INSERT INTO sequences (key, value) VALUES ('setup:platform', 1) ON CONFLICT (key) DO NOTHING RETURNING key`))) return;
+    for (const r of (await tx.query(`SELECT id, permissions FROM roles WHERE NOT coalesce(is_portal, false)`)).rows) {
+      const p = (typeof r.permissions === 'string' ? JSON.parse(r.permissions) : r.permissions) ?? {};
+      if (p['*'] != null || p.reports != null) continue;
+      await tx.query(`UPDATE roles SET permissions = $1 WHERE id = $2`, [JSON.stringify({ ...p, reports: 2 }), r.id]);
+    }
+    for (const [code, url] of Object.entries(TRACKING)) await tx.query(`UPDATE carrier SET tracking_url = $2 WHERE code = $1 AND tracking_url IS NULL`, [code, url]);
+    await tx.query(`UPDATE company SET milestone_alerts = true WHERE milestone_alerts IS NULL`);
+    await tx.query(`UPDATE shipment SET alert_customer = true WHERE alert_customer IS NULL`);
+    await tx.query(`UPDATE shipment SET cargo_type = 'General' WHERE cargo_type IS NULL`);
+    await tx.query(`UPDATE users SET language = 'English' WHERE language IS NULL`);
+    // the first office is the head office; the others are its branches
+    await tx.query(`UPDATE branch SET office_type = 'Head Office', parent_branch_id = NULL WHERE id = (SELECT min(id) FROM branch) AND NOT EXISTS (SELECT 1 FROM branch WHERE office_type = 'Head Office')`);
+    await tx.query(`UPDATE branch SET office_type = 'Branch Office', parent_branch_id = (SELECT min(id) FROM branch WHERE office_type = 'Head Office') WHERE office_type IS NULL`);
+    await tx.query(
+      `UPDATE invoice i SET market = CASE WHEN o.country_id IS NOT NULL AND c.country_id IS NOT NULL AND o.country_id <> c.country_id THEN 'Overseas' ELSE 'Domestic' END
+         FROM organization o, company c WHERE o.id = i.party_id AND c.id = 1 AND i.market IS NULL`);
+  });
+  resetCompanyCache();
+}
+
 export async function seedReference(db: Db, opts: { baseCurrency?: string } = {}): Promise<boolean> {
+  const fresh = await seedBase(db, opts);
+  await ensureCrm(db);
+  await ensurePlatform(db);
+  return fresh;
+}
+
+async function seedBase(db: Db, opts: { baseCurrency?: string }): Promise<boolean> {
   if (await db.one(`SELECT 1 AS x FROM company LIMIT 1`)) return false;
   const base = opts.baseCurrency || process.env.BASE_CURRENCY || 'INR';
   await db.tx(async (tx) => {

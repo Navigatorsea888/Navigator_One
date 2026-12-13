@@ -1,5 +1,5 @@
+import { booksOf, booksOfEntity, crossRate } from '../core/books.ts';
 import type { Ctx } from '../core/meta.ts';
-import { getCompany } from '../core/crud.ts';
 import { bad } from '../core/errors.ts';
 
 export const MODES = ['SEA', 'AIR', 'LAND'];
@@ -8,18 +8,27 @@ export const LOAD_TYPES = ['FCL', 'LCL', 'BREAKBULK', 'RORO', 'LOOSE', 'FTL', 'L
 export const BASIS = ['Per Shipment', 'Per Container', 'Per TEU', 'Per KG', 'Per Chargeable KG', 'Per CBM', 'Per W/M', 'Per Package', 'Per Document', 'Per Day', 'Percentage'];
 export const FREIGHT_TERMS = ['PREPAID', 'COLLECT'];
 export const SERVICE_TYPES = ['Port to Port', 'Door to Port', 'Port to Door', 'Door to Door'];
+export const LANGUAGES = ['English (United Kingdom)', 'English (United States)', 'Arabic', 'Chinese (Simplified)', 'Dutch', 'French', 'German', 'Hindi', 'Portuguese', 'Spanish'];
+export const JOB_TITLES = ['Managing Director', 'General Manager', 'Commercial Manager', 'Procurement Manager', 'Logistics Manager', 'Supply Chain Manager', 'Project Manager', 'Operations Manager', 'Finance Manager', 'Buyer', 'Engineer', 'Other'];
+export const SERVICE_CLASSES = ['Sea Freight', 'Air Freight', 'Land Transport', 'Customs Clearance', 'Warehousing', 'Project Cargo', 'Integrated Logistics'];
 
-/** Default currency and exchange rate on charge-style rows (currency blank -> base, rate blank -> current rate). */
-export async function fillRates(ctx: Ctx, rows: any[], pairs: [currencyField: string, rateField: string][]) {
-  const company = await getCompany(ctx.db);
+/** The books a record belongs to: its legal entity, else that of its branch, else that of the user's branch. */
+export const booksFor = (ctx: Ctx, rec: any) => (rec?.entity_id ? booksOfEntity(ctx.db, rec.entity_id) : booksOf(ctx.db, rec?.branch_id ?? ctx.user.branch_id));
+
+/**
+ * Default currency and exchange rate on charge-style rows (currency blank -> base, rate blank -> current rate).
+ * "Base" is the currency of the legal entity the record belongs to: pass the record as `of` when the rows are its lines.
+ */
+export async function fillRates(ctx: Ctx, rows: any[], pairs: [currencyField: string, rateField: string][], of?: any) {
+  const books = await booksFor(ctx, of ?? rows[0]);
   const cache = new Map<number, number>();
   for (const row of rows) {
     for (const [cf, rf] of pairs) {
-      if (!row[cf]) row[cf] = company.base_currency_id ?? null;
+      if (!row[cf]) row[cf] = books.base_currency_id ?? null;
       if (!row[cf]) continue;
-      if (row[cf] === company.base_currency_id) { row[rf] = 1; continue; }
+      if (row[cf] === books.base_currency_id) { row[rf] = 1; continue; }
       if (!row[rf] || Number(row[rf]) <= 0) {
-        if (!cache.has(row[cf])) cache.set(row[cf], Number((await ctx.db.one(`SELECT rate FROM currency WHERE id = $1`, [row[cf]]))?.rate) || 0);
+        if (!cache.has(row[cf])) cache.set(row[cf], Math.round((await crossRate(ctx.db, row[cf], books.base_currency_id)) * 1e6) / 1e6);
         row[rf] = cache.get(row[cf]);
         if (!row[rf]) throw bad('No exchange rate is set for one of the currencies used. Add it under Masters → Currencies.');
       }

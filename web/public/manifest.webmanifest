@@ -1,0 +1,19 @@
+{
+  "name": "Navigator One",
+  "short_name": "Navigator One",
+  "description": "Freight forwarding, customs, warehouse and accounts in one place.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f4f6f9",
+  "theme_color": "#00204a",
+  "icons": [
+    { "src": "/icon.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Shipments", "url": "/e/shipment" },
+    { "name": "Track a shipment", "url": "/track" }
+  ]
+}

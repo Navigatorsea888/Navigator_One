@@ -56,7 +56,13 @@ describe('role permissions', () => {
     expect((await hr.get('/api/e/shipment')).status).toBe(403);
     expect((await hr.get('/api/e/invoice')).status).toBe(403);
     expect((await hr.get('/api/reports/trial_balance')).status).toBe(403);
-    expect((await hr.get('/api/auth/me')).body.nav.map((g: any) => g.label)).toEqual(['HR']);
+    // staff get the assistant and the report builder (both read with the user's own access); nothing from other modules
+    const hrNav = (await hr.get('/api/auth/me')).body.nav;
+    // (department modules may add their own groups, e.g. safety reporting open to all staff; the core areas of other teams stay closed)
+    const groups = hrNav.map((g: any) => g.label);
+    expect(groups).toEqual(expect.arrayContaining(['HR', 'Tools']));
+    for (const closed of ['Sales & CRM', 'Operations', 'Customs', 'Warehouse', 'Finance', 'Administration']) expect(groups).not.toContain(closed);
+    expect(hrNav.find((g: any) => g.label === 'Tools').items.map((i: any) => i.label)).toEqual(expect.arrayContaining(['Assistant', 'Report Builder', 'Approvals']));
 
     const mgr = await api(app, await addUser(admin, db, 'mgr1', 'Management'));
     expect((await mgr.get('/api/e/organization')).status).toBe(200);

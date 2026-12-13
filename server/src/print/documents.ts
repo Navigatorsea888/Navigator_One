@@ -1,30 +1,32 @@
 // Printable documents rendered as self-contained HTML (print to PDF from the browser).
+import { booksOf } from '../core/books.ts';
 import { getCompany, getRecord, permLevel, LEVEL } from '../core/crud.ts';
-import { forbidden, n, notFound } from '../core/errors.ts';
+import { forbidden, n, notFound, today } from '../core/errors.ts';
 import { asSystem, entity, type Ctx } from '../core/meta.ts';
+import { pack } from '../core/packs.ts';
 import { jobProfit } from '../services/operations.service.ts';
 
-const esc = (v: any): string => (v == null ? '' : String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!)));
-const nl = (v: any) => esc(v).replace(/\n/g, '<br>');
+export const esc = (v: any): string => (v == null ? '' : String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!)));
+export const nl = (v: any) => esc(v).replace(/\n/g, '<br>');
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const date = (v: any) => { if (!v) return ''; const s = String(v).slice(0, 10).split('-'); return s.length === 3 ? `${s[2]} ${MONTHS[Number(s[1]) - 1]} ${s[0]}` : esc(v); };
-const num = (v: any, dp = 2) => (v == null || v === '' ? '' : n(v).toLocaleString('en-US', { minimumFractionDigits: dp, maximumFractionDigits: dp }));
-const qty = (v: any) => (v == null || v === '' ? '' : n(v).toLocaleString('en-US', { maximumFractionDigits: 3 }));
+export const date = (v: any) => { if (!v) return ''; const s = String(v).slice(0, 10).split('-'); return s.length === 3 ? `${s[2]} ${MONTHS[Number(s[1]) - 1]} ${s[0]}` : esc(v); };
+export const num = (v: any, dp = 2) => (v == null || v === '' ? '' : n(v).toLocaleString('en-US', { minimumFractionDigits: dp, maximumFractionDigits: dp }));
+export const qty = (v: any) => (v == null || v === '' ? '' : n(v).toLocaleString('en-US', { maximumFractionDigits: 3 }));
 
-interface Party { name: string; address: string; city: string; state: string; postal_code: string; country: string; tax_id: string; phone: string; email: string }
-async function party(ctx: Ctx, id: number | null): Promise<Party | null> {
+export interface Party { name: string; address: string; city: string; state: string; postal_code: string; country: string; tax_id: string; phone: string; email: string }
+export async function party(ctx: Ctx, id: number | null): Promise<Party | null> {
   if (!id) return null;
   return (await ctx.db.one(`SELECT o.name, o.address, o.city, o.state, o.postal_code, c.name AS country, o.tax_id, o.phone, o.email FROM organization o LEFT JOIN country c ON c.id = o.country_id WHERE o.id = $1`, [id])) ?? null;
 }
-const partyBlock = (p: Party | null, opts: { tax?: boolean; contact?: boolean } = {}) => !p ? '' : [
+export const partyBlock = (p: Party | null, opts: { tax?: boolean; contact?: boolean } = {}) => !p ? '' : [
   `<strong>${esc(p.name)}</strong>`, nl(p.address), esc([p.city, p.state, p.postal_code].filter(Boolean).join(', ')), esc(p.country),
   opts.tax && p.tax_id ? `Tax ID: ${esc(p.tax_id)}` : '', opts.contact ? esc([p.phone, p.email].filter(Boolean).join(' · ')) : '',
 ].filter(Boolean).join('<br>');
 
-const box = (label: string, value: string, cls = '') => `<div class="box ${cls}"><div class="lbl">${esc(label)}</div><div class="val">${value || '&nbsp;'}</div></div>`;
-const grid = (cols: number, ...cells: string[]) => `<div class="grid" style="grid-template-columns:repeat(${cols},1fr)">${cells.join('')}</div>`;
-interface Col { label: string; value: (r: any, i: number) => string; align?: 'right' | 'center'; width?: string }
-const table = (cols: Col[], rows: any[], foot = '') =>
+export const box = (label: string, value: string, cls = '') => `<div class="box ${cls}"><div class="lbl">${esc(label)}</div><div class="val">${value || '&nbsp;'}</div></div>`;
+export const grid = (cols: number, ...cells: string[]) => `<div class="grid" style="grid-template-columns:repeat(${cols},1fr)">${cells.join('')}</div>`;
+export interface Col { label: string; value: (r: any, i: number) => string; align?: 'right' | 'center'; width?: string }
+export const table = (cols: Col[], rows: any[], foot = '') =>
   `<table><thead><tr>${cols.map((c) => `<th style="${c.align ? `text-align:${c.align};` : ''}${c.width ? `width:${c.width}` : ''}">${esc(c.label)}</th>`).join('')}</tr></thead><tbody>${
     rows.length ? rows.map((r, i) => `<tr>${cols.map((c) => `<td style="${c.align ? `text-align:${c.align}` : ''}">${c.value(r, i)}</td>`).join('')}</tr>`).join('') : `<tr><td colspan="${cols.length}" class="muted" style="text-align:center">—</td></tr>`
   }</tbody>${foot}</table>`;
@@ -50,22 +52,33 @@ td{padding:5px 7px;border-bottom:1px solid #d5dee8;vertical-align:top}tfoot td{b
 .bar{max-width:210mm;margin:10px auto 0;font:13px Arial,sans-serif;color:#33475f;text-align:center}
 @page{size:A4;margin:0}@media print{body{background:#fff}.page{margin:0;box-shadow:none;width:auto;min-height:0;page-break-after:always}.bar{display:none}.foot{position:fixed}}`;
 
-async function page(ctx: Ctx, title: string, no: string, body: string, opts: { draft?: boolean } = {}): Promise<string> {
-  const c = await getCompany(ctx.db);
-  const country = c.country_id ? (await ctx.db.one(`SELECT name FROM country WHERE id = $1`, [c.country_id]))?.name : '';
+export async function page(ctx: Ctx, title: string, no: string, body: string, opts: { draft?: boolean } = {}): Promise<string> {
+  const co = await getCompany(ctx.db);
+  // an office that is a legal entity of its own issues documents in its own name
+  const office = ctx.printBranchId ? await ctx.db.one(`SELECT legal_name, address, city, country_id, phone, email, tax_id FROM branch WHERE id = $1 AND coalesce(legal_name, '') <> ''`, [ctx.printBranchId]) : null;
+  // ... and so does a legal entity of the group other than the default one
+  const bk = await booksOf(ctx.db, ctx.printBranchId);
+  const ent = !office && !bk.is_default && bk.row ? bk.row : null;
+  const c = office ? { ...co, legal_name: office.legal_name, address: office.address ?? co.address, city: office.city ?? co.city, country_id: office.country_id ?? co.country_id, phone: office.phone ?? co.phone, email: office.email ?? co.email, tax_id: office.tax_id ?? co.tax_id }
+    : ent ? { ...co, name: ent.name, legal_name: ent.legal_name || ent.name, address: ent.address, city: ent.city, country_id: ent.country_id, phone: ent.phone, email: ent.email, website: ent.website ?? co.website, tax_id: ent.tax_id } : co;
+  const land = c.country_id ? await ctx.db.one(`SELECT name, code FROM country WHERE id = $1`, [c.country_id]) : null;
+  const country = land?.name ?? '';
+  // the registration number is called what that country calls it (BIN in Kazakhstan, TRN in the UAE…)
+  // (an office that never said which country it is in keeps the general label rather than borrowing head office's)
+  const taxLabel = (ent || office?.country_id ? pack(land?.code)?.taxIdLabel : null) ?? 'Tax Reg. No';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(title)} ${esc(no)}</title><style>${CSS}</style></head><body>
 <div class="bar">Use your browser's Print command (Ctrl/Cmd + P) to print or save as PDF.</div>
 <div class="page">${opts.draft ? '<div class="draft">DRAFT</div>' : ''}
-<div class="head"><img src="/logo.png" alt="Navigator Sea Land"><div class="co"><strong>${esc(c.legal_name || c.name)}</strong><br>${nl(c.address)}${c.city ? `<br>${esc(c.city)}${country ? ', ' + esc(country) : ''}` : ''}<br>${esc([c.phone, c.email, c.website].filter(Boolean).join(' · '))}${c.tax_id ? `<br>Tax Reg. No: ${esc(c.tax_id)}` : ''}</div></div>
+<div class="head"><img src="/logo.png" alt="Navigator Sea Land"><div class="co"><strong>${esc(c.legal_name || c.name)}</strong><br>${nl(c.address)}${c.city ? `<br>${esc(c.city)}${country ? ', ' + esc(country) : ''}` : ''}<br>${esc([c.phone, c.email, c.website].filter(Boolean).join(' · '))}${c.tax_id ? `<br>${esc(taxLabel)}: ${esc(c.tax_id)}` : ''}</div></div>
 <div class="title"><h1>${esc(title)}</h1><div class="no">${esc(no)}</div></div>
 ${body}
-<div class="foot"><span>${esc(c.name)} — Navigating Your Success</span><span>${esc(title)} ${esc(no)} · printed ${date(new Date().toISOString())}</span></div>
+<div class="foot"><span>${esc(c.name)} — Navigating Your Success</span><span>${esc(title)} ${esc(no)} · printed ${date(today())}</span></div>
 </div></body></html>`;
 }
 
-const route = (s: any) => `${esc(s.origin_id__label)} → ${esc(s.destination_id__label)}`;
-const cargoRows = (s: any) => (s.children.packages?.length ? s.children.packages : [{ pkgs: s.pkgs, package_type_id__label: s.package_type_id__label, description: s.goods_description || s.commodity, gross_weight: s.gross_weight, volume: s.volume, marks: s.marks_numbers }]);
-const containerList = (s: any) => (s.children.containers ?? []).map((c: any) => `${esc(c.container_no)} / ${esc(c.container_type_id__label)}${c.seal_no ? ` / Seal ${esc(c.seal_no)}` : ''}`).join('<br>');
+export const route = (s: any) => `${esc(s.origin_id__label)} → ${esc(s.destination_id__label)}`;
+export const cargoRows = (s: any) => (s.children.packages?.length ? s.children.packages : [{ pkgs: s.pkgs, package_type_id__label: s.package_type_id__label, description: s.goods_description || s.commodity, gross_weight: s.gross_weight, volume: s.volume, marks: s.marks_numbers }]);
+export const containerList = (s: any) => (s.children.containers ?? []).map((c: any) => `${esc(c.container_no)} / ${esc(c.container_type_id__label)}${c.seal_no ? ` / Seal ${esc(c.seal_no)}` : ''}`).join('<br>');
 
 async function shipmentDoc(ctx: Ctx, doc: string, id: number): Promise<string> {
   const s = await getRecord(ctx, 'shipment', id);
@@ -120,7 +133,7 @@ async function shipmentDoc(ctx: Ctx, doc: string, id: number): Promise<string> {
   }
   if (doc === 'delivery_order') {
     return page(ctx, 'Delivery Order', s.delivery_order_no || s.number, header + cargoTable
-      + grid(4, box('Containers / Seals', containerList(s), 's2 tall'), box('Delivery Order No.', esc(s.delivery_order_no || s.number)), box('Date', date(new Date().toISOString())))
+      + grid(4, box('Containers / Seals', containerList(s), 's2 tall'), box('Delivery Order No.', esc(s.delivery_order_no || s.number)), box('Date', date(today())))
       + `<p>To the terminal / CFS operator: please deliver the above consignment to <strong>${esc(consignee?.name ?? customer?.name)}</strong> or their authorised clearing agent, subject to customs release and payment of all port charges.</p>`
       + `<div class="sign"><div>Received by (name, signature, date)</div><div>Authorised signatory</div></div>`);
   }
@@ -266,7 +279,14 @@ async function customsDoc(ctx: Ctx, id: number): Promise<string> {
   return page(ctx, 'Customs Declaration Checklist', d.number, body, { draft: d.status === 'Draft' });
 }
 
+type DocMaker = (ctx: Ctx, id: number) => Promise<string>;
+const extra = new Map<string, DocMaker>();
+/** Documents added by other modules (print/more-documents.ts). */
+export const registerDocument = (entityKey: string, doc: string, make: DocMaker) => { extra.set(`${entityKey}/${doc}`, make); };
+
 export async function renderDocument(ctx: Ctx, key: string, doc: string, id: number): Promise<string> {
+  const more = extra.get(`${key}/${doc}`);
+  if (more) return more(ctx, id);
   switch (key) {
     case 'shipment': return shipmentDoc(ctx, doc, id);
     case 'quotation': return quotationDoc(ctx, id);

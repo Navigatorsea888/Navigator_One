@@ -1,3 +1,4 @@
+import { today } from '../core/errors.ts';
 import { F, child, defineEntity } from '../core/meta.ts';
 import { BASIS } from './common.ts';
 
@@ -25,7 +26,7 @@ defineEntity({
   hooks: {
     async afterSave(ctx, rec) {
       // keep currency.rate in step with the most recent dated rate
-      const latest = await ctx.db.one(`SELECT rate FROM exchange_rate WHERE currency_id = $1 AND rate_date <= current_date ORDER BY rate_date DESC, id DESC LIMIT 1`, [rec.currency_id]);
+      const latest = await ctx.db.one(`SELECT rate FROM exchange_rate WHERE currency_id = $1 AND rate_date <= $2 ORDER BY rate_date DESC, id DESC LIMIT 1`, [rec.currency_id, today()]);
       if (latest) await ctx.db.query(`UPDATE currency SET rate = $1, updated_at = now() WHERE id = $2`, [latest.rate, rec.currency_id]);
     },
   },
@@ -117,13 +118,16 @@ defineEntity({
     F.str('tax_id', { label: 'Tax ID (GSTIN / VAT / EIN)' }), F.str('customs_id', { label: 'Customs ID (IEC / EORI)' }),
     F.ref('currency_id', 'currency', { label: 'Billing Currency' }), F.int('payment_terms_days', { default: 30, label: 'Payment Terms (days)' }),
     F.money('credit_limit', { internal: true, help: 'In base currency. Blank = no limit' }), F.ref('sales_person_id', 'user', { internal: true }),
+    F.enum('abc_code', ['A', 'B', 'C'], { label: 'ABC Code', internal: true, filter: true, help: 'Potential against risk: A is the best' }),
+    F.ref('segment_id', 'segment', { internal: true, filter: true, clears: ['sub_segment_id'] }),
+    F.ref('sub_segment_id', 'sub_segment', { internal: true, refFilter: { segment_id: '$segment_id' }, showIf: { field: 'segment_id', filled: true } }),
     F.bool('active', { default: true, filter: true }), F.text('notes', { span: 4, internal: true }),
   ],
   children: [child('contacts', 'organization_contact', 'organization_id', 'Contacts')],
   sections: [
     { title: 'General', fields: ['code', 'name', 'is_customer', 'is_vendor', 'is_agent', 'is_carrier', 'active'] },
     { title: 'Address & Contact', fields: ['address', 'city', 'state', 'postal_code', 'country_id', 'phone', 'email', 'website'] },
-    { title: 'Commercial', fields: ['tax_id', 'customs_id', 'currency_id', 'payment_terms_days', 'credit_limit', 'sales_person_id', 'notes'] },
+    { title: 'Commercial', fields: ['tax_id', 'customs_id', 'currency_id', 'payment_terms_days', 'credit_limit', 'sales_person_id', 'abc_code', 'segment_id', 'sub_segment_id', 'notes'] },
   ],
   list: ['code', 'name', 'city', 'country_id', 'is_customer', 'is_vendor', 'is_agent', 'phone', 'email', 'active'],
   views: [
@@ -136,6 +140,8 @@ defineEntity({
     { label: 'Quotations', entity: 'quotation', fk: 'customer_id' },
     { label: 'Invoices & Bills', entity: 'invoice', fk: 'party_id' },
     { label: 'Activities', entity: 'activity', fk: 'organization_id' },
+    { label: 'Opportunities', entity: 'opportunity', fk: 'organization_id' },
+    { label: 'CRM Contacts', entity: 'contact', fk: 'organization_id' },
   ],
 });
 
@@ -144,5 +150,25 @@ defineEntity({
   fields: [
     F.ref('organization_id', 'organization'), F.str('name', { required: true, width: 180 }), F.str('designation', { width: 150 }),
     F.str('email', { width: 220 }), F.str('phone', { width: 150 }), F.bool('is_primary', { label: 'Primary', width: 80 }),
+  ],
+});
+
+defineEntity({
+  key: 'segment', label: 'Segment', module: 'masters', defaultSort: 'name:asc',
+  fields: [F.str('name', { required: true, unique: true, search: true, span: 2 }), F.bool('active', { default: true })],
+  related: [{ label: 'Sub Segments', entity: 'sub_segment', fk: 'segment_id' }],
+});
+
+defineEntity({
+  key: 'sub_segment', label: 'Sub Segment', module: 'masters', defaultSort: 'name:asc',
+  fields: [F.ref('segment_id', 'segment', { required: true, filter: true }), F.str('name', { required: true, search: true, span: 2 }), F.bool('active', { default: true })],
+  list: ['name', 'segment_id', 'active'],
+});
+
+defineEntity({
+  key: 'price_list', label: 'Price List', module: 'masters', title: ['code', 'name'], defaultSort: 'code:asc',
+  fields: [
+    F.str('code', { required: true, unique: true, search: true }), F.str('name', { required: true, search: true, span: 2 }),
+    F.ref('currency_id', 'currency', { required: true, filter: true }), F.bool('active', { default: true }),
   ],
 });

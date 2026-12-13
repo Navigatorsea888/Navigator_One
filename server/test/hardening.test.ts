@@ -405,6 +405,20 @@ describe('accounting', () => {
     expect((await a.get(`/api/e/invoice/${inv.id}`)).body.balance).toBe(300);
     expect(await control(party)).toBe(300);
   });
+  it('never asks the database what day it is', async () => {
+    // The business date is the server's (today()). A hosted database keeps UTC, so "current_date" in a query is yesterday for the
+    // first hours of the day in India: API keys that ran out yesterday still worked, contracts and quotations expired a day late,
+    // and a clearance stamped just after midnight carried the wrong date.
+    const { readdirSync, readFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const src = join(import.meta.dirname, '..', 'src');
+    const hits: string[] = [];
+    for (const f of readdirSync(src, { recursive: true }) as string[]) {
+      if (!f.endsWith('.ts')) continue;
+      readFileSync(join(src, f), 'utf8').split('\n').forEach((line, i) => { if (/\bcurrent_date\b|now\(\)::date/i.test(line)) hits.push(`${f}:${i + 1}`); });
+    }
+    expect(hits).toEqual([]);
+  });
   it('keeps the sub-ledgers equal to the control accounts after all of the above', async () => {
     expect(await ledgerDiff(db)).toBe(0);
     const far = plus(30); // past every document dated in these tests

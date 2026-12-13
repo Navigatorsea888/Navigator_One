@@ -4,6 +4,7 @@
 import { PGlite, types } from '@electric-sql/pglite';
 import pg from 'pg';
 import fs from 'node:fs';
+import { config } from '../config.ts';
 
 export interface QueryResult<T = any> { rows: T[]; rowCount: number }
 export interface Db {
@@ -14,6 +15,8 @@ export interface Db {
   /** Runs fn inside a transaction. Nested calls join the outer transaction. */
   tx<T>(fn: (db: Db) => Promise<T>): Promise<T>;
   close(): Promise<void>;
+  /** On a transaction handle of a database server: the pool it was taken from (for work that needs a connection of its own). */
+  pool?: Db;
 }
 
 /** Postgres prints timestamptz as "2026-12-10 11:13:56.202+00" - normalise to ISO-8601 UTC. */
@@ -21,6 +24,29 @@ const tsToIso = (v: string): string => {
   const d = new Date(v.replace(' ', 'T').replace(/([+-]\d\d)$/, '$1:00'));
   return Number.isNaN(d.getTime()) ? v : d.toISOString();
 };
+/**
+ * The session runs in the server's own time zone (TZ), so that a day worked out in SQL (created_at::date) is the same
+ * day as today() gives. In UTC, work done in India before 05:30 would be reported under the day before.
+ */
+const ok = (z?: string): z is string => !!z && /^[A-Za-z][A-Za-z0-9_+\-/]*$/.test(z);
+/**
+ * The names to try, best first. Node reports some zones by an old name (Asia/Calcutta) that not every PostgreSQL
+ * server knows, so the name set in TZ comes first, and the present distance from UTC is the last resort.
+ */
+export function zoneCommands(): string[] {
+  const minutes = -new Date().getTimezoneOffset(), abs = Math.abs(minutes);
+  const offset = `${minutes < 0 ? '-' : '+'}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
+  const named = Intl.DateTimeFormat().resolvedOptions().timeZone, today: Record<string, string> = { 'Asia/Calcutta': 'Asia/Kolkata', 'Asia/Katmandu': 'Asia/Kathmandu', 'Asia/Rangoon': 'Asia/Yangon', 'Asia/Saigon': 'Asia/Ho_Chi_Minh', 'Europe/Kiev': 'Europe/Kyiv' };
+  return [...new Set([process.env.TZ, today[named], named].filter(ok))].map((z) => `SET TIME ZONE '${z}'`).concat(`SET TIME ZONE INTERVAL '${offset}' HOUR TO MINUTE`);
+}
+let works: string | null = null; // found with the first connection, used for the others
+async function setZone(run: (sql: string) => Promise<unknown>): Promise<void> {
+  if (works) { await run(works); return; }
+  const all = zoneCommands();
+  for (const [i, sql] of all.entries()) {
+    try { await run(sql); works = sql; return; } catch (e: any) { if (i === all.length - 1 || e?.code !== '22023') throw e; }
+  }
+}
 const prep = (params?: any[]) => params?.map((p) => (p === undefined ? null : p));
 
 function wrap(kind: Db['kind'], q: (sql: string, params?: any[]) => Promise<QueryResult>, ex: (sql: string) => Promise<void>, txImpl: Db['tx'] | null, close: () => Promise<void>): Db {
@@ -43,7 +69,7 @@ export async function openPglite(dataDir?: string): Promise<Db> {
     [types.TIMESTAMPTZ]: tsToIso,
   };
   const lite = await PGlite.create({ dataDir, parsers });
-  await lite.exec(`SET TIME ZONE 'UTC'`);
+  await setZone((sql) => lite.exec(sql));
   const run = (h: any) => async (sql: string, params?: any[]) => {
     const r = await h.query(sql, params);
     return { rows: r.rows as any[], rowCount: r.affectedRows ?? r.rows.length };
@@ -54,22 +80,58 @@ export async function openPglite(dataDir?: string): Promise<Db> {
   return root;
 }
 
-export async function openPostgres(url: string): Promise<Db> {
+/**
+ * Works out the TLS setting for a PostgreSQL URL, following libpq's meaning of sslmode:
+ * disable = no TLS, require = encrypted without checking the certificate, verify-ca / verify-full = checked.
+ * DATABASE_SSL overrides the URL, and DATABASE_CA_CERT always means "check against this certificate".
+ * Hosted Supabase databases only accept TLS, so they default to `require`.
+ * Returns the URL without its sslmode parameters, because node-postgres would otherwise read them its own way.
+ */
+export function sslFor(rawUrl: string, mode = config.databaseSsl, caFile = config.databaseCaCert): { url: string; ssl: false | { rejectUnauthorized: boolean; ca?: string } } {
+  const u = new URL(rawUrl);
+  const inUrl = (u.searchParams.get('sslmode') || '').toLowerCase();
+  for (const k of ['sslmode', 'sslrootcert', 'uselibpqcompat']) u.searchParams.delete(k);
+  const hosted = /\.supabase\.(co|com)$/i.test(u.hostname);
+  const want = mode || ({ disable: 'off', allow: 'off', prefer: 'require', require: 'require', 'verify-ca': 'verify', 'verify-full': 'verify' } as Record<string, string>)[inUrl] || (hosted ? 'require' : 'off');
+  if (!['off', 'require', 'verify'].includes(want)) throw new Error(`DATABASE_SSL must be off, require or verify (got "${want}")`);
+  const url = u.toString();
+  if (caFile) return { url, ssl: { rejectUnauthorized: true, ca: fs.readFileSync(caFile, 'utf8') } };
+  if (want === 'off') return { url, ssl: false };
+  return { url, ssl: { rejectUnauthorized: want === 'verify' } };
+}
+
+/**
+ * A connection that is put on the server's time zone before anyone uses it. Done with a query rather than a start-up option,
+ * because connection poolers (Supabase, PgBouncer) refuse start-up options.
+ */
+class ZonedClient extends pg.Client {
+  override connect(cb?: any): any {
+    const set = () => setZone((sql) => super.query(sql));
+    if (typeof cb !== 'function') return super.connect().then(set).then(() => undefined);
+    super.connect((err: Error | undefined) => { if (err) return cb(err); set().then(() => cb(), cb); });
+  }
+}
+
+export async function openPostgres(rawUrl: string): Promise<Db> {
   pg.types.setTypeParser(1700, (v: string) => parseFloat(v)); // numeric
   pg.types.setTypeParser(20, (v: string) => Number(v)); // int8
   pg.types.setTypeParser(1082, (v: string) => v); // date
   pg.types.setTypeParser(1184, tsToIso); // timestamptz
-  const pool = new pg.Pool({ connectionString: url, max: 10, options: '-c timezone=UTC' });
+  const { url, ssl } = sslFor(rawUrl);
+  const pool = new pg.Pool({ connectionString: url, ssl, max: config.databasePoolMax, Client: ZonedClient } as pg.PoolConfig);
+  pool.on('error', (e) => console.error('database connection lost:', e.message)); // an idle connection dropping must not stop the server
   const run = (h: { query: (s: string, p?: any[]) => Promise<any> }) => async (sql: string, params?: any[]) => {
     const r = await h.query(sql, params);
     return { rows: r.rows as any[], rowCount: r.rowCount ?? 0 };
   };
-  return wrap('postgres', run(pool), async (sql) => { await pool.query(sql); },
+  const root: Db = wrap('postgres', run(pool), async (sql) => { await pool.query(sql); },
     async (fn) => {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        const out = await fn(wrap('postgres', run(client), async (sql) => { await client.query(sql); }, null, async () => {}));
+        const inner = wrap('postgres', run(client), async (sql) => { await client.query(sql); }, null, async () => {});
+        inner.pool = root;
+        const out = await fn(inner);
         await client.query('COMMIT');
         return out;
       } catch (e) {
@@ -80,6 +142,7 @@ export async function openPostgres(url: string): Promise<Db> {
       }
     },
     () => pool.end());
+  return root;
 }
 
 export async function openDb(opts: { url?: string; dataDir?: string }): Promise<Db> {

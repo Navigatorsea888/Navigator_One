@@ -76,9 +76,12 @@ export async function jobProfit(ctx: Ctx, shipmentId: number) {
     `SELECT coalesce(sum(CASE WHEN sell_invoice_id IS NULL THEN sell_base ELSE 0 END), 0) AS unbilled_revenue,
             coalesce(sum(CASE WHEN cost_invoice_id IS NULL THEN cost_base ELSE 0 END), 0) AS unbilled_cost
        FROM shipment_charge WHERE shipment_id = $1`, [shipmentId]);
+  // petty cash spent on the job (posted cash vouchers) is a cost of the job too
+  const cash = n((await ctx.db.one(
+    `SELECT coalesce(sum(l.amount), 0) AS x FROM cash_voucher_line l JOIN cash_voucher v ON v.id = l.cash_voucher_id WHERE v.status = 'Posted' AND coalesce(l.shipment_id, v.shipment_id) = $1`, [shipmentId]))?.x);
   const est = { revenue: n(ship.revenue_total), cost: n(ship.cost_total), profit: n(ship.profit) };
-  const act = { revenue: r2(n(a.revenue)), cost: r2(n(a.cost)), profit: r2(n(a.revenue) - n(a.cost)) };
-  return { estimated: est, actual: act, unbilled_revenue: r2(n(open.unbilled_revenue)), unbilled_cost: r2(n(open.unbilled_cost)) };
+  const act = { revenue: r2(n(a.revenue)), cost: r2(n(a.cost) + cash), profit: r2(n(a.revenue) - n(a.cost) - cash) };
+  return { estimated: est, actual: act, cash_expenses: r2(cash), unbilled_revenue: r2(n(open.unbilled_revenue)), unbilled_cost: r2(n(open.unbilled_cost)) };
 }
 
 /** A charge that is on an invoice or vendor bill must stay as it was billed, or the job and the ledger drift apart. */
@@ -125,7 +128,7 @@ addHooks('shipment', {
     }
     rec.chargeable_weight = chargeableWeight(rec.mode, rec.gross_weight, rec.volume);
     dropStaleRates(rec.children.charges, existing?.children.charges, [['sell_currency_id', 'sell_ex_rate'], ['cost_currency_id', 'cost_ex_rate']]);
-    await fillRates(ctx, rec.children.charges, [['sell_currency_id', 'sell_ex_rate'], ['cost_currency_id', 'cost_ex_rate']]);
+    await fillRates(ctx, rec.children.charges, [['sell_currency_id', 'sell_ex_rate'], ['cost_currency_id', 'cost_ex_rate']], rec);
     if (!existing && !rec.sales_person_id && rec.customer_id) {
       rec.sales_person_id = (await ctx.db.one(`SELECT sales_person_id FROM organization WHERE id = $1`, [rec.customer_id]))?.sales_person_id ?? null;
     }
@@ -240,7 +243,7 @@ addHooks('consolidation', {
       if (!hs.length) throw bad('Attach house shipments before apportioning costs');
       const locked = hs.find((h) => h.status === 'Closed');
       if (locked) throw conflict(`House ${locked.number} is closed. Reopen it or detach it before apportioning.`);
-      await fillRates(ctx, costs, [['currency_id', 'ex_rate']]);
+      await fillRates(ctx, costs, [['currency_id', 'ex_rate']], rec);
       for (const cost of costs) {
         if (!cost.vendor_id) throw bad(`Master cost "${cost.description ?? cost.charge_code_id__label}": choose the vendor`);
         const basis = (h: any) => (cost.apportion_by === 'Equal' ? 1 : cost.apportion_by === 'Volume' ? n(h.volume) : cost.apportion_by === 'Gross Weight' ? n(h.gross_weight) : n(h.chargeable_weight));

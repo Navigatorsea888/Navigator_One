@@ -1,15 +1,39 @@
 // Double-entry accounting: journals, invoice/bill posting, receipts/payments with FX gain/loss.
+import { booksOf, booksOfEntity, crossRate, reportingCurrency } from '../core/books.ts';
 import { createRecord, getCompany, getRecord, patch } from '../core/crud.ts';
 import { addDays, bad, conflict, n, r2, today } from '../core/errors.ts';
-import { addHooks, asSystem, type Ctx } from '../core/meta.ts';
+import { addHooks, asSystem, entity, field, hasEntity, type Ctx } from '../core/meta.ts';
 import { dropStaleRate, fillRates } from '../modules/common.ts';
 import { isAR, isNote } from '../modules/finance.ts';
 
 export interface JLine { account_id: number; debit?: number; credit?: number; description?: string; party_id?: number | null; shipment_id?: number | null }
 
-export async function assertPeriodOpen(ctx: Ctx, date: string) {
+/** Nothing is posted into a closed period: the group-wide lock of Company Settings, or the lock of the record's own legal entity. */
+export async function assertPeriodOpen(ctx: Ctx, date: string, entityId?: number | null) {
   const c = await getCompany(ctx.db);
   if (c.books_locked_until && date <= c.books_locked_until) throw conflict(`The books are locked up to ${c.books_locked_until}. Use a later date or ask Finance to unlock the period.`);
+  const bk = await booksOfEntity(ctx.db, entityId);
+  if (bk.books_locked_until && date <= bk.books_locked_until) throw conflict(`The books of ${bk.name} are locked up to ${bk.books_locked_until}. Use a later date or ask Finance to unlock the period.`);
+}
+
+const ACCOUNT_KEYS = ['ar_account_id', 'ap_account_id', 'fx_account_id', 'retained_earnings_account_id', 'default_revenue_account_id', 'default_cost_account_id', 'default_bank_account_id'];
+/** Company Settings with the control accounts and base currency of one legal entity laid over them. */
+export async function settingsFor(ctx: Ctx, entityId?: number | null): Promise<any> {
+  const c = await getCompany(ctx.db);
+  const bk = await booksOfEntity(ctx.db, entityId);
+  const out = { ...c, base_currency_id: bk.base_currency_id, base_currency: bk.base_currency, entity_id: bk.entity_id };
+  for (const k of ACCOUNT_KEYS) if (bk.row?.[k]) out[k] = bk.row[k];
+  return out;
+}
+
+/** The legal entity a journal belongs to: named by the caller, else that of the document it comes from, else that of its branch. */
+async function entityOfJournal(ctx: Ctx, j: { entity_id?: number | null; source_type: string; source_id: number; branch_id?: number | null }): Promise<number | null> {
+  if (j.entity_id) return j.entity_id;
+  if (j.source_type && hasEntity(j.source_type) && field(entity(j.source_type), 'entity_id') && j.source_id) {
+    const src = await ctx.db.one(`SELECT entity_id FROM ${entity(j.source_type).table} WHERE id = $1`, [j.source_id]);
+    if (src?.entity_id) return src.entity_id;
+  }
+  return (await booksOf(ctx.db, j.branch_id ?? ctx.user.branch_id)).entity_id;
 }
 
 function checkBalanced(lines: JLine[]) {
@@ -19,8 +43,11 @@ function checkBalanced(lines: JLine[]) {
 }
 
 /** Creates a posted journal. Lines with a negative amount are flipped to the other side. */
-export async function postJournal(ctx: Ctx, j: { date: string; memo: string; source_type: string; source_id: number; source_no: string; branch_id?: number | null; reversal_of_id?: number; lines: JLine[] }): Promise<number> {
-  await assertPeriodOpen(ctx, j.date);
+export async function postJournal(ctx: Ctx, j: { date: string; memo: string; source_type: string; source_id: number; source_no: string; branch_id?: number | null; entity_id?: number | null; reversal_of_id?: number; lines: JLine[] }): Promise<number> {
+  const entityId = await entityOfJournal(ctx, j);
+  await assertPeriodOpen(ctx, j.date, entityId);
+  const bk = await booksOfEntity(ctx.db, entityId);
+  const reportRate = (await crossRate(ctx.db, bk.base_currency_id, (await reportingCurrency(ctx.db)).id)) || 1;
   const lines = j.lines.map((l) => {
     let debit = r2(n(l.debit)), credit = r2(n(l.credit));
     if (debit < 0) { credit += -debit; debit = 0; }
@@ -30,7 +57,7 @@ export async function postJournal(ctx: Ctx, j: { date: string; memo: string; sou
   checkBalanced(lines);
   const rec = await createRecord(asSystem(ctx), 'journal', {
     journal_date: j.date, memo: j.memo, source_type: j.source_type, source_id: j.source_id, source_no: j.source_no,
-    branch_id: j.branch_id ?? null, reversal_of_id: j.reversal_of_id ?? null, status: 'Posted', children: { lines },
+    branch_id: j.branch_id ?? null, entity_id: entityId, report_rate: reportRate, reversal_of_id: j.reversal_of_id ?? null, status: 'Posted', children: { lines },
   });
   return rec.id;
 }
@@ -38,7 +65,7 @@ export async function postJournal(ctx: Ctx, j: { date: string; memo: string; sou
 export async function reverseJournal(ctx: Ctx, journalId: number, memo: string): Promise<number> {
   const j = await getRecord(asSystem(ctx), 'journal', journalId);
   return postJournal(ctx, {
-    date: today(), memo, source_type: j.source_type, source_id: j.source_id, source_no: j.source_no, branch_id: j.branch_id, reversal_of_id: j.id,
+    date: today(), memo, source_type: j.source_type, source_id: j.source_id, source_no: j.source_no, branch_id: j.branch_id, entity_id: j.entity_id, reversal_of_id: j.id,
     lines: j.children.lines.map((l: any) => ({ account_id: l.account_id, debit: l.credit, credit: l.debit, description: l.description, party_id: l.party_id, shipment_id: l.shipment_id })),
   });
 }
@@ -77,7 +104,7 @@ async function creditCheck(ctx: Ctx, inv: any) {
 }
 
 async function postInvoice(ctx: Ctx, inv: any) {
-  const company = await getCompany(ctx.db);
+  const company = await settingsFor(ctx, inv.entity_id);
   const lines: any[] = inv.children.lines;
   if (!lines.length) throw bad('Add at least one line before posting');
   if (!(n(inv.total) > 0)) throw bad('The document total must be greater than zero');
@@ -149,9 +176,9 @@ async function cancelInvoice(ctx: Ctx, inv: any) {
 
 async function payInvoice(ctx: Ctx, inv: any) {
   if (isNote(inv.type)) throw bad('Credit and debit notes are settled by applying them to an invoice (Applies To Invoice), not by payment');
-  const company = await getCompany(ctx.db);
+  const company = await settingsFor(ctx, inv.entity_id);
   if (!company.default_bank_account_id) throw bad('Set a default bank account in Admin → Company Settings');
-  const cur = await ctx.db.one(`SELECT rate FROM currency WHERE id = $1`, [inv.currency_id]);
+  const cur = { rate: await crossRate(ctx.db, inv.currency_id, company.base_currency_id) };
   const pay = await createRecord(asSystem(ctx), 'payment', {
     type: isAR(inv.type) ? 'Receipt' : 'Payment', party_id: inv.party_id, payment_date: today(), bank_account_id: company.default_bank_account_id,
     currency_id: inv.currency_id, ex_rate: inv.currency_id === company.base_currency_id ? 1 : n(cur?.rate) || inv.ex_rate, amount: inv.balance, branch_id: inv.branch_id,
@@ -161,7 +188,7 @@ async function payInvoice(ctx: Ctx, inv: any) {
 }
 
 async function postPayment(ctx: Ctx, p: any) {
-  const company = await getCompany(ctx.db);
+  const company = await settingsFor(ctx, p.entity_id);
   if (!(n(p.amount) > 0)) throw bad('Amount must be greater than zero');
   if (n(p.allocated) > n(p.amount) + 0.004) throw bad('The allocated amount exceeds the payment amount');
   const receipt = p.type === 'Receipt';
@@ -227,7 +254,7 @@ addHooks('journal', {
     }
   },
   actions: {
-    async post(ctx, rec) { checkBalanced(rec.children.lines); await assertPeriodOpen(ctx, rec.journal_date); },
+    async post(ctx, rec) { checkBalanced(rec.children.lines); await assertPeriodOpen(ctx, rec.journal_date, rec.entity_id); },
     async reverse(ctx, rec) {
       if (rec.source_type && rec.source_type !== 'manual') throw conflict(`This journal was created by ${rec.source_no}. Cancel that document instead.`);
       const already = await ctx.db.one(`SELECT number FROM journal WHERE reversal_of_id = $1`, [rec.id]);

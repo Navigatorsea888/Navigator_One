@@ -4,8 +4,11 @@ import { hashPassword } from '../core/auth.ts';
 import { createRecord, listRecords, runAction, updateRecord } from '../core/crud.ts';
 import { addDays, today } from '../core/errors.ts';
 import type { Ctx } from '../core/meta.ts';
+import { demoSeedAdditions } from '../core/registry.ts';
 import type { Db } from '../db/adapter.ts';
 import { validContainerNo } from '../modules/common.ts';
+import { mailDomain, seedCrmDemo } from './crm-demo.ts';
+import { seedExtDemo } from './ext-demo.ts';
 import { DEMO_PASSWORD } from './reference.ts';
 
 export const containerNo = (prefix: string, serial: number): string => {
@@ -17,7 +20,7 @@ export const containerNo = (prefix: string, serial: number): string => {
 export async function seedDemo(db: Db): Promise<void> {
   const admin = await db.one(`SELECT u.id, u.name, u.email, u.branch_id FROM users u ORDER BY u.id LIMIT 1`);
   const user: SessionUser = { id: admin.id, name: admin.name, email: admin.email, role: 'Administrator', branch_id: admin.branch_id, organization_id: null, permissions: { '*': 3 }, is_portal: false };
-  const ctx: Ctx = { db, user };
+  const ctx: Ctx = { db, user, quiet: true }; // back-dated history: no alert emails, webhooks or rules
   const mk = (key: string, data: any) => createRecord(ctx, key, data);
   const run = (key: string, id: number, action: string, payload?: any) => runAction(ctx, key, id, action, payload);
   const idOf = async (table: string, col: string, val: string): Promise<number> => {
@@ -41,7 +44,7 @@ export async function seedDemo(db: Db): Promise<void> {
   const roleId = async (name: string) => idOf('roles', 'name', name);
   const users: Record<string, number> = {};
   for (const [key, name, role] of [['ops', 'Priya Nair', 'Operations'], ['sales', 'Arjun Mehta', 'Sales'], ['finance', 'Fatima Khan', 'Finance'], ['warehouse', 'Ravi Kumar', 'Warehouse'], ['customs', 'Deepa Iyer', 'Customs'], ['manager', 'Sanjay Rao', 'Management'], ['hr', 'Meera Pillai', 'HR']] as const) {
-    users[key] = (await mk('user', { name, email: `${key}@navigatorsealand.com`, password: DEMO_PASSWORD, role_id: await roleId(role), branch_id: admin.branch_id })).id;
+    users[key] = (await mk('user', { name, email: `${key}@navigatorsealand.com`, password: DEMO_PASSWORD, role_id: await roleId(role), branch_id: admin.branch_id, credit_controller: role === 'Finance' })).id;
   }
   const blr = await mk('branch', { code: 'MAA', name: 'Chennai Branch', city: 'Chennai', country_id: IN });
   await db.query(`UPDATE branch SET city = 'Mumbai', address = '14 Ballard Estate, Fort' WHERE code = 'HQ'`);
@@ -53,7 +56,7 @@ export async function seedDemo(db: Db): Promise<void> {
   // ---- organisations ----
   const org = async (name: string, city: string, cc: string, flags: any, extra: any = {}) => (await mk('organization', {
     name, city, country_id: await country(cc), payment_terms_days: 30, currency_id: cc === 'IN' ? INR : USD, sales_person_id: flags.is_customer ? users.sales : null,
-    children: { contacts: [{ name: extra.contact ?? 'Accounts Desk', email: `contact@${name.toLowerCase().replace(/[^a-z]+/g, '').slice(0, 14)}.example`, phone: extra.phone ?? '', is_primary: true }] }, ...flags, ...extra, contact: undefined,
+    children: { contacts: [{ name: extra.contact ?? 'Accounts Desk', email: `contact@${mailDomain(name)}.example`, phone: extra.phone ?? '', is_primary: true }] }, ...flags, ...extra, contact: undefined,
   })).id;
   const C = { customer: true } as any;
   const zenith = await org('Zenith Textiles Pvt Ltd', 'Tiruppur', 'IN', { is_customer: true }, { address: '221 Avinashi Road', tax_id: '33AAACZ1111B1Z2', customs_id: 'IEC0411001122', credit_limit: 5000000, contact: 'Lakshmi Raman' });
@@ -134,6 +137,7 @@ export async function seedDemo(db: Db): Promise<void> {
     await run('journal', j.id, 'post');
   };
   await jv(-170, 'Share capital introduced', [['1010', 6000000, 0], ['3000', 0, 6000000]]);
+  await jv(-165, 'Petty cash float drawn from the bank', [['1000', 25000, 0], ['1010', 0, 25000]]); // so cash vouchers never leave the cash account overdrawn
   for (const m of [-140, -110, -80, -50, -20]) await jv(m, 'Office rent and utilities', [['6010', 24000, 0], ['6020', 6500, 0], ['1010', 0, 30500]]);
 
   // ---- A: sea export FCL via quotation (in transit, partly collected) ----
@@ -239,7 +243,7 @@ export async function seedDemo(db: Db): Promise<void> {
   await db.query(`UPDATE quotation SET status = 'Rejected' WHERE id = $1`, [q4.id]);
 
   // ---- CRM ----
-  const lead = async (name: string, company: string, cc: string, source: string, interest: string, status: string, value: number) => mk('lead', { name, company, email: `${name.split(' ')[0].toLowerCase()}@${company.toLowerCase().replace(/[^a-z]+/g, '').slice(0, 12)}.example`, country_id: await country(cc), source, interest, status, estimated_value: value, assigned_to_id: users.sales });
+  const lead = async (name: string, company: string, cc: string, source: string, interest: string, status: string, value: number) => mk('lead', { name, company, email: `${name.split(' ')[0].toLowerCase()}@${mailDomain(company)}.example`, country_id: await country(cc), source, interest, status, estimated_value: value, assigned_to_id: users.sales });
   await lead('Nikhil Bansal', 'Aravalli Ceramics', 'IN', 'Trade Show', 'Sea Freight', 'New', 1800000); await lead('Sophie Laurent', 'Maison Lumière SARL', 'FR', 'Website', 'Air Freight', 'Contacted', 950000);
   await lead('Omar Haddad', 'Cedar Foods Trading', 'AE', 'Referral', 'Multiple', 'Qualified', 2600000); await lead('Grace Tan', 'Straits Electronics Pte', 'SG', 'Agent Network', 'Sea Freight', 'New', 1200000);
   await mk('opportunity', { title: 'Zenith — annual EU garments contract', organization_id: zenith, stage: 'Negotiation', expected_revenue: 7200000, probability: 70, expected_close: d(21), mode: 'SEA', owner_id: users.sales });
@@ -249,6 +253,8 @@ export async function seedDemo(db: Db): Promise<void> {
   await mk('activity', { type: 'Meeting', subject: 'Contract review with Zenith procurement', organization_id: zenith, due_at: `${d(2)}T05:30:00Z`, owner_id: users.sales });
   await mk('activity', { type: 'Call', subject: 'Follow up on GCC air rates', organization_id: deccan, due_at: `${d(-1)}T09:00:00Z`, done: true, owner_id: users.sales });
   await mk('activity', { type: 'Email', subject: 'Send revised FCL quotation', organization_id: harbor, due_at: `${d(1)}T04:00:00Z`, owner_id: users.sales });
+
+  await seedCrmDemo(db);
 
   // ---- warehouse ----
   const wh = await mk('warehouse', { code: 'BOM-WH1', name: 'Bhiwandi Distribution Centre', type: 'General', address: 'Rajlaxmi Logistics Park, Bhiwandi', area_sqm: 4200, branch_id: admin.branch_id });
@@ -277,4 +283,8 @@ export async function seedDemo(db: Db): Promise<void> {
   await mk('asset', { name: 'Forklift 3T electric', category: 'Equipment', purchase_date: d(-400), purchase_cost: 1150000, useful_life_years: 8, branch_id: admin.branch_id, serial_no: 'FL3E-22871' });
   await mk('asset', { name: 'Office laptops (12 units)', category: 'IT', purchase_date: d(-250), purchase_cost: 780000, useful_life_years: 4, branch_id: admin.branch_id });
   await mk('purchase_order', { vendor_id: vCfs, order_date: d(-6), expected_date: d(4), children: { lines: [{ description: 'Stretch wrap film 23 micron (rolls)', qty: 200, rate: 310 }, { description: 'Wooden pallets 1200 x 1000', qty: 150, rate: 620 }] } });
+
+  await seedExtDemo(db);
+  // demo data of the modules, in the order they were loaded
+  for (const s of demoSeedAdditions()) await s.run(ctx, { mk, run, idOf, d });
 }

@@ -42,7 +42,7 @@ addHooks('quotation', {
     if (rec.valid_until && rec.quote_date && rec.valid_until < rec.quote_date) throw bad('Valid Until cannot be before the quote date');
     rec.chargeable_weight = chargeableWeight(rec.mode, rec.gross_weight, rec.volume);
     dropStaleRates(rec.children.charges, existing?.children.charges, [['sell_currency_id', 'sell_ex_rate'], ['cost_currency_id', 'cost_ex_rate']]);
-    await fillRates(ctx, rec.children.charges, [['sell_currency_id', 'sell_ex_rate'], ['cost_currency_id', 'cost_ex_rate']]);
+    await fillRates(ctx, rec.children.charges, [['sell_currency_id', 'sell_ex_rate'], ['cost_currency_id', 'cost_ex_rate']], rec);
     if (!existing && !rec.terms) rec.terms = (await getCompany(ctx.db)).quotation_terms ?? null;
   },
   actions: {
@@ -112,5 +112,5 @@ export async function quoteFromRates(ctx: Ctx, body: { rate_ids: number[]; custo
 
 /** Housekeeping: quotations past their validity become Expired. */
 export async function expireQuotations(ctx: Ctx) {
-  await ctx.db.query(`UPDATE quotation SET status = 'Expired', updated_at = now() WHERE status = 'Sent' AND valid_until < current_date`);
+  await ctx.db.query(`UPDATE quotation SET status = 'Expired', updated_at = now() WHERE status = 'Sent' AND valid_until < $1`, [today()]);
 }
