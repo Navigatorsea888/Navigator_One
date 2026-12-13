@@ -48,3 +48,20 @@ describe('several copies of the server', () => {
     expect(await alone(db, async () => 'free again')).toBe('free again');
   });
 });
+
+describe('a database connection that is lost', () => {
+  it('fails the work in hand, not the whole server', async () => {
+    if (db.kind !== 'postgres') return;
+    const cut = db.tx(async (t) => {
+      const { pid } = (await t.one(`SELECT pg_backend_pid() AS pid`))!;
+      await db.query(`SELECT pg_terminate_backend($1)`, [pid]);
+      await pause(200); // the loss is noticed while nothing is being asked: without a listener that stops the process
+      await t.query('SELECT 1');
+    });
+    await expect(cut).rejects.toThrow();
+    expect(await db.one('SELECT 1 AS n')).toEqual({ n: 1 });
+  });
+  it('looks for the order of many joins only briefly', async () => {
+    expect((await db.one(`SELECT current_setting('join_collapse_limit') AS v`))?.v).toBe('4');
+  });
+});

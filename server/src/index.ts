@@ -6,7 +6,7 @@ import { SYSTEM_USER, purgeSessions, verifyPassword } from './core/auth.ts';
 import { keepFilesIn } from './core/files.ts';
 import { runDailyJobs, runEnsures } from './core/registry.ts';
 import { alone, markPrepared, preparedBy, programMark } from './core/together.ts';
-import { keepZone, openDb } from './db/adapter.ts';
+import { keepSettings, openDb } from './db/adapter.ts';
 import { migrate } from './db/migrate.ts';
 import './modules/index.ts';
 import { seedDemo } from './seed/demo.ts';
@@ -22,7 +22,7 @@ if (config.fileStore === 'database') keepFilesIn(db);
 
 const prepare = async () => {
   await migrate(db);
-  if (config.databaseUrl) await keepZone(db, config.databaseUrl);
+  if (config.databaseUrl) await keepSettings(db, config.databaseUrl);
   const fresh = await seedReference(db);
   await runEnsures(db); // set-up data the modules need (default legal entity, country packs, document folders…); safe to repeat
   if (fresh) {

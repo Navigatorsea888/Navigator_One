@@ -40,6 +40,13 @@ export function zoneCommands(): string[] {
   const named = Intl.DateTimeFormat().resolvedOptions().timeZone, today: Record<string, string> = { 'Asia/Calcutta': 'Asia/Kolkata', 'Asia/Katmandu': 'Asia/Kathmandu', 'Asia/Rangoon': 'Asia/Yangon', 'Asia/Saigon': 'Asia/Ho_Chi_Minh', 'Europe/Kiev': 'Europe/Kyiv' };
   return [...new Set([process.env.TZ, today[named], named].filter(ok))].map((z) => `SET TIME ZONE '${z}'`).concat(`SET TIME ZONE INTERVAL '${offset}' HOUR TO MINUTE`);
 }
+/**
+ * A list joins a table to each object it refers to (a shipment to more than twenty) only to show their names, so the
+ * order of the joins hardly matters. Trying out orders took PostgreSQL 240 ms for each page of shipments, against
+ * 3 ms to fetch it; looking at four tables at a time gives the same plan in a tenth of that.
+ */
+const PLANNER = { name: 'join_collapse_limit', value: '4' };
+const PLAN_BRIEFLY = `SET ${PLANNER.name} = ${PLANNER.value}`;
 let works: string | null = null; // found with the first connection, used for the others
 async function setZone(run: (sql: string) => Promise<unknown>): Promise<void> {
   if (works) { await run(works); return; }
@@ -71,6 +78,7 @@ export async function openPglite(dataDir?: string): Promise<Db> {
   };
   const lite = await PGlite.create({ dataDir, parsers });
   await setZone((sql) => lite.exec(sql));
+  await lite.exec(PLAN_BRIEFLY);
   const run = (h: any) => async (sql: string, params?: any[]) => {
     const r = await h.query(sql, params);
     return { rows: r.rows as any[], rowCount: r.affectedRows ?? r.rows.length };
@@ -102,12 +110,17 @@ export function sslFor(rawUrl: string, mode = config.databaseSsl, caFile = confi
 }
 
 /**
- * A connection that is put on the server's time zone before anyone uses it. Done with a query rather than a start-up option,
+ * A connection that is put on the server's time zone (and planner setting) before anyone uses it. Done with a query rather than a start-up option,
  * because connection poolers (Supabase, PgBouncer) refuse start-up options.
  */
 class ZonedClient extends pg.Client {
+  constructor(options?: any) {
+    super(options);
+    // a connection lost in the middle of a transaction must fail that transaction, not stop the server
+    this.on('error', (e) => console.error('database connection lost:', e.message));
+  }
   override connect(cb?: any): any {
-    const set = () => setZone((sql) => super.query(sql));
+    const set = () => setZone((sql) => super.query(`${PLAN_BRIEFLY}; ${sql}`));
     if (typeof cb !== 'function') return super.connect().then(set).then(() => undefined);
     super.connect((err: Error | undefined) => { if (err) return cb(err); set().then(() => cb(), cb); });
   }
@@ -120,7 +133,7 @@ export async function openPostgres(rawUrl: string): Promise<Db> {
   pg.types.setTypeParser(1184, tsToIso); // timestamptz
   const { url, ssl } = sslFor(rawUrl);
   const pool = new pg.Pool({ connectionString: url, ssl, max: config.databasePoolMax, Client: ZonedClient } as pg.PoolConfig);
-  pool.on('error', (e) => console.error('database connection lost:', e.message)); // an idle connection dropping must not stop the server
+  pool.on('error', () => {}); // an idle connection dropping must not stop the server either; it is logged by the connection itself
   const run = (h: { query: (s: string, p?: any[]) => Promise<any> }) => async (sql: string, params?: any[]) => {
     const r = await h.query(sql, params);
     return { rows: r.rows as any[], rowCount: r.rowCount ?? 0 };
@@ -157,16 +170,16 @@ export async function openPostgres(rawUrl: string): Promise<Db> {
 /** Does the address lead to a pooler that lends a connection for one transaction only? Supabase's listens on port 6543. */
 export const lendsPerTransaction = (url: string): boolean => /\.pooler\.supabase\.com$/i.test(new URL(url).hostname) && new URL(url).port === '6543';
 /**
- * Behind such a pooler, settings made when connecting do not stay with us. So the time zone is also noted in the
- * database as this user's own default, which every new connection starts with.
+ * Behind such a pooler, settings made when connecting do not stay with us. So the time zone and the planner setting
+ * are also noted in the database as this user's own defaults, which every new connection starts with.
  */
-export async function keepZone(db: Db, url: string): Promise<void> {
+export async function keepSettings(db: Db, url: string): Promise<void> {
   const zone = /^SET TIME ZONE '([^']+)'$/.exec(works ?? '')?.[1];
-  if (db.kind !== 'postgres' || !lendsPerTransaction(url) || !zone) return;
-  const now = await db.one(`SELECT current_database() AS d, current_user AS u, EXISTS (SELECT 1 FROM pg_db_role_setting s WHERE s.setrole = current_user::regrole AND s.setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database()) AND lower($1) IN (SELECT lower(x) FROM unnest(s.setconfig) x)) AS kept`, [`TimeZone=${zone}`]);
-  if (now!.kept) return;
+  if (db.kind !== 'postgres' || !lendsPerTransaction(url)) return;
+  const want = [...(zone ? [{ name: 'TimeZone', value: zone }] : []), PLANNER];
+  const now = await db.one(`SELECT current_database() AS d, current_user AS u, ARRAY(SELECT lower(unnest(s.setconfig)) FROM pg_db_role_setting s WHERE s.setrole = current_user::regrole AND s.setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database())) AS kept`);
   const name = (s: string) => `"${s.replaceAll('"', '""')}"`;
-  await db.exec(`ALTER ROLE ${name(now!.u)} IN DATABASE ${name(now!.d)} SET timezone TO '${zone}'`);
+  for (const w of want) if (!now!.kept.includes(`${w.name}=${w.value}`.toLowerCase())) await db.exec(`ALTER ROLE ${name(now!.u)} IN DATABASE ${name(now!.d)} SET ${w.name} TO '${w.value}'`);
 }
 
 export async function openDb(opts: { url?: string; dataDir?: string }): Promise<Db> {

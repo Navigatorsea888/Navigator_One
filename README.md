@@ -136,7 +136,7 @@ What is different there:
 
 - **No permanent disk.** Uploaded files are kept in the database (`FILE_STORE=database`, table `stored_file`), so they count towards its size. The limit per file is 4 MB, because Vercel refuses larger requests.
 - **The nightly backup of the application is off**, since its file would be lost. Use the backups of the database provider, and check that your plan has them.
-- **Several copies of the server may run at once.** The first copy of a new version upgrades the database while the others wait. Emails, webhooks and the hourly work are done by one copy at a time, and a change to the settings reaches the other copies within 10 seconds. The server notes its time zone as the database user's default, because the transaction pooler does not keep session settings.
+- **Several copies of the server may run at once.** The first copy of a new version upgrades the database while the others wait. Emails, webhooks and the hourly work are done by one copy at a time, and a change to the settings reaches the other copies within 10 seconds. The server notes its time zone and one planner setting as the database user's defaults, because the transaction pooler does not keep session settings.
 - **The server sleeps when nobody uses it.** The first visit after a pause takes a few seconds. Reminders, expiry and queued emails run while it is awake, and once a day from `vercel.json` (hourly needs a paid Vercel plan).
 
 ### Production notes
