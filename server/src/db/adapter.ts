@@ -5,6 +5,7 @@ import { PGlite, types } from '@electric-sql/pglite';
 import pg from 'pg';
 import fs from 'node:fs';
 import { config } from '../config.ts';
+import { noteQuery } from '../core/timing.ts';
 
 export interface QueryResult<T = any> { rows: T[]; rowCount: number }
 export interface Db {
@@ -124,9 +125,15 @@ export async function openPostgres(rawUrl: string): Promise<Db> {
     const r = await h.query(sql, params);
     return { rows: r.rows as any[], rowCount: r.rowCount ?? 0 };
   };
-  const root: Db = wrap('postgres', run(pool), async (sql) => { await pool.query(sql); },
+  // as pool.query does it, with the wait for a connection told apart from the question
+  const ask = async (sql: string, params?: any[]) => {
+    const t0 = Date.now(), client = await pool.connect(), t1 = Date.now();
+    let failed: Error | undefined;
+    try { return await run(client)(sql, params); } catch (e: any) { failed = e; throw e; } finally { client.release(failed?.message && !('severity' in failed && failed.severity === 'ERROR') ? failed : undefined); noteQuery(t1 - t0, Date.now() - t1); }
+  };
+  const root: Db = wrap('postgres', ask, async (sql) => { await pool.query(sql); },
     async (fn) => {
-      const client = await pool.connect();
+      const t0 = Date.now(), client = await pool.connect(), t1 = Date.now();
       try {
         // behind a transaction pooler the next statement may meet a connection nobody has set up, so each transaction says it itself
         await client.query(works ? `BEGIN; ${works.replace('SET TIME', 'SET LOCAL TIME')}` : 'BEGIN');
@@ -140,6 +147,7 @@ export async function openPostgres(rawUrl: string): Promise<Db> {
         throw e;
       } finally {
         client.release();
+        noteQuery(t1 - t0, Date.now() - t1);
       }
     },
     () => pool.end());

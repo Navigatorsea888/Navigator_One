@@ -27,6 +27,8 @@ export const config = {
   fileStore: process.env.FILE_STORE === 'database' ? 'database' : 'disk',
   /** when set, GET /api/public/run-jobs with "Authorization: Bearer …" does the hourly work (for hosts that stop the server when idle) */
   cronSecret: process.env.CRON_SECRET || '',
+  /** requests that take longer than this many milliseconds are logged with where the time went */
+  slowMs: Number(process.env.SLOW_REQUEST_MS || 3000),
   dataDir: process.env.DATA_DIR || path.join(ROOT, 'data'),
   webDist: path.join(ROOT, 'web', 'dist'),
   sessionHours: Number(process.env.SESSION_HOURS || 12),

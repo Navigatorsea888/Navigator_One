@@ -86,6 +86,7 @@ Set as environment variables, or in a `.env` file in the project folder (see `.e
 | `FILE_STORE` | `disk` | `database` keeps uploaded files in the database instead of `DATA_DIR`, for hosts without a permanent disk |
 | `DATABASE_POOL_MAX` | `10` | Database connections one server process may hold open |
 | `CRON_SECRET` | *(empty)* | When set, `GET /api/public/run-jobs` with `Authorization: Bearer <secret>` does the hourly work, for hosts that stop an idle server |
+| `SLOW_REQUEST_MS` | `3000` | Requests slower than this are logged with where the time went (waiting for a connection, the database, the server) |
 | `LOG_REQUESTS` | `false` | `true` logs every request |
 | `PUBLIC_URL` | *(empty)* | Address customers and vendors reach this server at, e.g. `https://erp.example.com`. Used for links in emails |
 | `SMTP_URL`, `MAIL_FROM` | *(empty)* | Mail server, e.g. `smtp://user:password@smtp.example.com:587` (or `smtps://…:465`), and the sender address. When empty, emails wait in the outbox |

@@ -14,6 +14,7 @@ import { LEVEL, assertPerm, audit, veilChanges, createRecord, customFields, dele
 import { booksOf, reportingCurrency } from './core/books.ts';
 import { AppError, bad, forbidden, notFound } from './core/errors.ts';
 import { dropFile, getFile, putFile } from './core/files.ts';
+import { slowLine, watchRequest } from './core/timing.ts';
 import { allBoards, board, navAdditions, runFinals, routeAdditions, toneAdditions } from './core/registry.ts';
 import { allEntities, clientMeta, entity, hasEntity, type Ctx, type Entity } from './core/meta.ts';
 import type { Db } from './db/adapter.ts';
@@ -143,6 +144,8 @@ const MAX_IMPORT_ROWS = 5000;
 export async function buildApp(db: Db, opts: { logger?: boolean; jobs?: () => Promise<void>; /** visitors wait for this: the database may still be being prepared */ ready?: Promise<void> } = {}): Promise<FastifyInstance> {
   runFinals();
   const app = Fastify({ logger: opts.logger ? { level: 'info' } : false, bodyLimit: 5 * 1024 * 1024, trustProxy: config.trustProxy });
+  app.addHook('onRequest', (_req, _reply, done) => { watchRequest(done); });
+  app.addHook('onResponse', (req, _reply, done) => { const line = slowLine(req.method, req.routeOptions?.url ?? '', config.slowMs); if (line) console.warn(line); done(); });
   if (opts.ready) app.addHook('onRequest', async () => { await opts.ready; });
   await app.register(cookie);
   await app.register(multipart, { limits: { fileSize: config.maxUploadBytes, files: 1 } });
