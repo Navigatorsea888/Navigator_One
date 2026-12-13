@@ -128,7 +128,8 @@ export async function openPostgres(rawUrl: string): Promise<Db> {
     async (fn) => {
       const client = await pool.connect();
       try {
-        await client.query('BEGIN');
+        // behind a transaction pooler the next statement may meet a connection nobody has set up, so each transaction says it itself
+        await client.query(works ? `BEGIN; ${works.replace('SET TIME', 'SET LOCAL TIME')}` : 'BEGIN');
         const inner = wrap('postgres', run(client), async (sql) => { await client.query(sql); }, null, async () => {});
         inner.pool = root;
         const out = await fn(inner);
@@ -143,6 +144,21 @@ export async function openPostgres(rawUrl: string): Promise<Db> {
     },
     () => pool.end());
   return root;
+}
+
+/** Does the address lead to a pooler that lends a connection for one transaction only? Supabase's listens on port 6543. */
+export const lendsPerTransaction = (url: string): boolean => /\.pooler\.supabase\.com$/i.test(new URL(url).hostname) && new URL(url).port === '6543';
+/**
+ * Behind such a pooler, settings made when connecting do not stay with us. So the time zone is also noted in the
+ * database as this user's own default, which every new connection starts with.
+ */
+export async function keepZone(db: Db, url: string): Promise<void> {
+  const zone = /^SET TIME ZONE '([^']+)'$/.exec(works ?? '')?.[1];
+  if (db.kind !== 'postgres' || !lendsPerTransaction(url) || !zone) return;
+  const now = await db.one(`SELECT current_database() AS d, current_user AS u, EXISTS (SELECT 1 FROM pg_db_role_setting s WHERE s.setrole = current_user::regrole AND s.setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database()) AND lower($1) IN (SELECT lower(x) FROM unnest(s.setconfig) x)) AS kept`, [`TimeZone=${zone}`]);
+  if (now!.kept) return;
+  const name = (s: string) => `"${s.replaceAll('"', '""')}"`;
+  await db.exec(`ALTER ROLE ${name(now!.u)} IN DATABASE ${name(now!.d)} SET timezone TO '${zone}'`);
 }
 
 export async function openDb(opts: { url?: string; dataDir?: string }): Promise<Db> {

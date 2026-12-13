@@ -112,7 +112,7 @@ Create the PostgreSQL database with `ENCODING UTF8` and a Unicode locale (for ex
 
 Supabase is a hosted PostgreSQL server, so it is the second option above.
 
-1. In the Supabase dashboard choose **Connect**, copy the **Session pooler** connection string and put your database password into it. (The direct connection needs IPv6; the transaction pooler on port 6543 also works but the session pooler is the better fit for a long-running server.)
+1. In the Supabase dashboard choose **Connect**, copy the **Session pooler** connection string and put your database password into it. (The direct connection needs IPv6. The transaction pooler, port 6543, is for hosts that run several copies of the server, such as Vercel.)
 2. Put it in `.env` as `DATABASE_URL=...` and start the server. Tables, reference data and the demo company are created on the first start, exactly as with the embedded engine.
 
 Things to know:
@@ -127,19 +127,20 @@ Things to know:
 
 `Dockerfile.vercel` packs the server and the web app into one container, and `vercel.json` places it next to the database (`hnd1`, Tokyo) and calls the daily jobs. The Vercel project's framework must be **Container** (`vercel project update <name> --framework container`).
 
-1. Set these for Production: `DATABASE_URL` (the Supabase **session pooler** string), `CRON_SECRET` (a long random text), `APP_TZ` (for example `Asia/Kolkata`; Vercel keeps `TZ` for itself) and `PUBLIC_URL`.
+1. Set these for Production: `DATABASE_URL` (the Supabase **transaction pooler** string, port 6543; the session pooler allows about 15 connections in all, which a few copies of the server use up), `CRON_SECRET` (a long random text), `APP_TZ` (for example `Asia/Kolkata`; Vercel keeps `TZ` for itself) and `PUBLIC_URL`.
 2. Give every active account a password of its own. The server does not open while one still uses the published demo password.
-3. `vercel deploy --prod`
+3. Connect the GitHub repository to the project: every push to `main` is then published. Or publish by hand with `vercel deploy --prod`.
 
 What is different there:
 
 - **No permanent disk.** Uploaded files are kept in the database (`FILE_STORE=database`, table `stored_file`), so they count towards its size. The limit per file is 4 MB, because Vercel refuses larger requests.
 - **The nightly backup of the application is off**, since its file would be lost. Use the backups of the database provider, and check that your plan has them.
+- **Several copies of the server may run at once.** The first copy of a new version upgrades the database while the others wait. Emails, webhooks and the hourly work are done by one copy at a time, and a change to the settings reaches the other copies within 10 seconds. The server notes its time zone as the database user's default, because the transaction pooler does not keep session settings.
 - **The server sleeps when nobody uses it.** The first visit after a pause takes a few seconds. Reminders, expiry and queued emails run while it is awake, and once a day from `vercel.json` (hourly needs a paid Vercel plan).
 
 ### Production notes
 
-Put the server behind a reverse proxy that terminates HTTPS (Caddy, nginx), set `SECURE_COOKIES=true` and `TRUST_PROXY=true`, set `TZ` to the company's time zone, back up the database and the `uploads` folder inside `DATA_DIR`, and run the process under a supervisor (systemd, pm2). Run one server process: company settings are cached in memory.
+Put the server behind a reverse proxy that terminates HTTPS (Caddy, nginx), set `SECURE_COOKIES=true` and `TRUST_PROXY=true`, set `TZ` to the company's time zone, back up the database and the `uploads` folder inside `DATA_DIR`, and run the process under a supervisor (systemd, pm2). Several server processes may share one PostgreSQL database if uploaded files are shared too (`FILE_STORE=database`, or a common `DATA_DIR`).
 
 ## Modules
 

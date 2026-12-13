@@ -22,6 +22,7 @@ export async function migrate(db: Db): Promise<void> {
     CREATE TABLE IF NOT EXISTS notifications (id serial PRIMARY KEY, user_id integer NOT NULL, title text NOT NULL, body text, entity text, record_id integer, read_at timestamptz, created_at timestamptz NOT NULL DEFAULT now());
     CREATE INDEX IF NOT EXISTS ix_notifications_user ON notifications (user_id, id DESC);
     CREATE TABLE IF NOT EXISTS stored_file (area text NOT NULL, name text NOT NULL, data bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (area, name));
+    CREATE TABLE IF NOT EXISTS app_state (key text PRIMARY KEY, value text NOT NULL);
     CREATE TABLE IF NOT EXISTS automation_log (rule_id integer NOT NULL, record_id integer NOT NULL, on_date date NOT NULL, PRIMARY KEY (rule_id, record_id, on_date));
   `);
 
@@ -77,7 +78,7 @@ async function closeDataApi(db: Db): Promise<void> {
   if (db.kind !== 'postgres') return;
   const roles = (await db.query(`SELECT rolname FROM pg_roles WHERE rolname IN ('anon', 'authenticated')`)).rows.map((r) => r.rolname as string);
   if (!roles.length) return;
-  const mine = ['sessions', 'sequences', 'attachments', 'notifications', 'automation_log', 'stored_file', ...allEntities().map((e) => e.table)];
+  const mine = ['sessions', 'sequences', 'attachments', 'notifications', 'automation_log', 'stored_file', 'app_state', ...allEntities().map((e) => e.table)];
   const open = (await db.query(
     `SELECT c.relname, c.relrowsecurity AS rls, (${roles.map((r) => `has_table_privilege('${r}', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')`).join(' OR ')}) AS granted
        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace

@@ -22,12 +22,9 @@ export function assertPerm(ctx: Ctx, e: Entity, level: number, verb = 'access') 
 }
 
 // ---------- company settings cache ----------
-let companyCache: any = null;
-export async function getCompany(db: Db): Promise<any> {
-  if (!companyCache) companyCache = (await db.one(`SELECT c.*, cur.code AS base_currency FROM company c LEFT JOIN currency cur ON cur.id = c.base_currency_id WHERE c.id = 1`)) ?? {};
-  return companyCache;
-}
-export const resetCompanyCache = () => { companyCache = null; forgetBooks(); };
+export const getCompany = (db: Db): Promise<any> => cached('company', async () =>
+  (await db.one(`SELECT c.*, cur.code AS base_currency FROM company c LEFT JOIN currency cur ON cur.id = c.base_currency_id WHERE c.id = 1`)) ?? {});
+export const resetCompanyCache = () => { forget('company'); forgetBooks(); };
 
 // ---------- fields added by an administrator ----------
 const CUSTOM_TYPES: Record<string, FieldMeta['type']> = { Text: 'string', 'Long Text': 'text', Number: 'number', Date: 'date', 'Yes / No': 'bool', Choice: 'enum' };
@@ -44,7 +41,7 @@ export async function customFields(db: Db, key: string): Promise<FieldMeta[]> {
   });
   return all.get(key) ?? [];
 }
-export const resetCaches = () => { companyCache = null; forget(); };
+export const resetCaches = () => { forget(); };
 
 // ---------- numbering ----------
 export async function nextNumber(db: Db, prefix: string, pad = 5, yearly = true): Promise<string> {

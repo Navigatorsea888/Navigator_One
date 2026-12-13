@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import { booksOf } from '../../core/books.ts';
 import type { Ctx } from '../../core/meta.ts';
+import { INTEGRATIONS, unlessBusy } from '../../core/together.ts';
 import type { Db } from '../../db/adapter.ts';
 
 // ---------- the one way out ----------
@@ -171,50 +172,54 @@ export const onIntegrationDelivery = (fn: Outcome) => { outcomes.push(fn); };
 export const MAX_ATTEMPTS = 5;
 const WAIT_MINUTES = [1, 5, 15, 60];
 let busy = false;
-/** Send what is waiting. Safe to call often; one run at a time. `force` ignores the pause between tries. */
+/** Send what is waiting. Safe to call often; one run at a time, in all copies of the server together. `force` ignores the pause between tries. */
 export async function deliverIntegrations(db: Db, o: { limit?: number; force?: boolean } = {}): Promise<{ sent: number; failed: number; waiting: number }> {
   const out = { sent: 0, failed: 0, waiting: 0 };
   if (busy) return out;
   busy = true;
   try {
-    const rows = (await db.query(
-      `SELECT * FROM intg_message WHERE direction = 'Outbound' AND status = 'Queued' AND outbox_id IS NULL ${o.force ? '' : 'AND (next_try_at IS NULL OR next_try_at <= now())'} ORDER BY id LIMIT ${Math.max(1, Math.min(o.limit ?? 50, 200))}`)).rows;
-    const fail = async (m: any, text: string) => {
-      await db.query(`UPDATE intg_message SET status = 'Failed', error = $1, updated_at = now() WHERE id = $2`, [text, m.id]);
-      out.failed++;
-      for (const fn of outcomes) await fn(db, m, 'Failed').catch(() => {});
-    };
-    for (const m of rows) {
-      const conn = m.connection_id ? await db.one(`SELECT * FROM intg_connection WHERE id = $1`, [m.connection_id]) : null;
-      const def = conn ? systems.get(conn.system) : undefined;
-      if (!conn || !def?.deliver) { await fail(m, 'The connection this message was meant for no longer exists'); continue; }
-      if (def.staleAfterMs && Date.now() - new Date(m.created_at).getTime() > def.staleAfterMs) { await fail(m, 'Not sent: it waited too long for a connection to be worth sending'); continue; }
-      const why = conn.active === false ? `${conn.name} is switched off` : readiness(conn).why;
-      if (why) {
-        out.waiting++;
-        const text = `Waiting: ${why.replace(/^Not connected — /, 'not connected — ')}`;
-        if (m.error !== text) await db.query(`UPDATE intg_message SET error = $1 WHERE id = $2`, [text, m.id]);
-        continue;
-      }
-      try {
-        const r = await def.deliver(db, conn, m);
-        await db.query(`UPDATE intg_message SET status = $1, sent_at = now(), error = NULL, attempts = coalesce(attempts, 0) + 1, response = $2, external_id = coalesce($3, external_id), next_try_at = NULL, updated_at = now() WHERE id = $4`,
-          [r.status ?? 'Sent', r.response ? scrub(r.response).slice(0, 4000) : null, r.externalId ?? null, m.id]);
-        await db.query(`UPDATE intg_connection SET status = 'Connected', last_success_at = now(), last_error = NULL WHERE id = $1`, [conn.id]);
-        out.sent++;
-        for (const fn of outcomes) await fn(db, m, 'Sent').catch(() => {});
-      } catch (err: any) {
-        const attempts = (m.attempts ?? 0) + 1;
-        const text = scrub(String(err?.message ?? err)).slice(0, 300);
-        const final = err?.final === true || attempts >= MAX_ATTEMPTS;
-        await db.query(`UPDATE intg_message SET status = $1, error = $2, attempts = $3, next_try_at = now() + ($4 || ' minutes')::interval, updated_at = now() WHERE id = $5`,
-          [final ? 'Failed' : 'Queued', text, attempts, String(WAIT_MINUTES[Math.min(attempts - 1, WAIT_MINUTES.length - 1)]), m.id]);
-        await db.query(`UPDATE intg_connection SET status = 'Error', last_error = $1, last_error_at = now() WHERE id = $2`, [text, conn.id]);
-        if (final) { out.failed++; for (const fn of outcomes) await fn(db, m, 'Failed').catch(() => {}); } else out.waiting++;
-      }
-    }
+    if (!(await db.one(`SELECT 1 AS x FROM intg_message WHERE direction = 'Outbound' AND status = 'Queued' AND outbox_id IS NULL LIMIT 1`))) return out;
+    await unlessBusy(db, INTEGRATIONS, () => deliver(db, o, out));
   } finally { busy = false; }
   return out;
+}
+async function deliver(db: Db, o: { limit?: number; force?: boolean }, out: { sent: number; failed: number; waiting: number }): Promise<void> {
+  const rows = (await db.query(
+    `SELECT * FROM intg_message WHERE direction = 'Outbound' AND status = 'Queued' AND outbox_id IS NULL ${o.force ? '' : 'AND (next_try_at IS NULL OR next_try_at <= now())'} ORDER BY id LIMIT ${Math.max(1, Math.min(o.limit ?? 50, 200))}`)).rows;
+  const fail = async (m: any, text: string) => {
+    await db.query(`UPDATE intg_message SET status = 'Failed', error = $1, updated_at = now() WHERE id = $2`, [text, m.id]);
+    out.failed++;
+    for (const fn of outcomes) await fn(db, m, 'Failed').catch(() => {});
+  };
+  for (const m of rows) {
+    const conn = m.connection_id ? await db.one(`SELECT * FROM intg_connection WHERE id = $1`, [m.connection_id]) : null;
+    const def = conn ? systems.get(conn.system) : undefined;
+    if (!conn || !def?.deliver) { await fail(m, 'The connection this message was meant for no longer exists'); continue; }
+    if (def.staleAfterMs && Date.now() - new Date(m.created_at).getTime() > def.staleAfterMs) { await fail(m, 'Not sent: it waited too long for a connection to be worth sending'); continue; }
+    const why = conn.active === false ? `${conn.name} is switched off` : readiness(conn).why;
+    if (why) {
+      out.waiting++;
+      const text = `Waiting: ${why.replace(/^Not connected — /, 'not connected — ')}`;
+      if (m.error !== text) await db.query(`UPDATE intg_message SET error = $1 WHERE id = $2`, [text, m.id]);
+      continue;
+    }
+    try {
+      const r = await def.deliver(db, conn, m);
+      await db.query(`UPDATE intg_message SET status = $1, sent_at = now(), error = NULL, attempts = coalesce(attempts, 0) + 1, response = $2, external_id = coalesce($3, external_id), next_try_at = NULL, updated_at = now() WHERE id = $4`,
+        [r.status ?? 'Sent', r.response ? scrub(r.response).slice(0, 4000) : null, r.externalId ?? null, m.id]);
+      await db.query(`UPDATE intg_connection SET status = 'Connected', last_success_at = now(), last_error = NULL WHERE id = $1`, [conn.id]);
+      out.sent++;
+      for (const fn of outcomes) await fn(db, m, 'Sent').catch(() => {});
+    } catch (err: any) {
+      const attempts = (m.attempts ?? 0) + 1;
+      const text = scrub(String(err?.message ?? err)).slice(0, 300);
+      const final = err?.final === true || attempts >= MAX_ATTEMPTS;
+      await db.query(`UPDATE intg_message SET status = $1, error = $2, attempts = $3, next_try_at = now() + ($4 || ' minutes')::interval, updated_at = now() WHERE id = $5`,
+        [final ? 'Failed' : 'Queued', text, attempts, String(WAIT_MINUTES[Math.min(attempts - 1, WAIT_MINUTES.length - 1)]), m.id]);
+      await db.query(`UPDATE intg_connection SET status = 'Error', last_error = $1, last_error_at = now() WHERE id = $2`, [text, conn.id]);
+      if (final) { out.failed++; for (const fn of outcomes) await fn(db, m, 'Failed').catch(() => {}); } else out.waiting++;
+    }
+  }
 }
 
 // a message queued by a click should not wait for the next round; the test suites deliver by hand

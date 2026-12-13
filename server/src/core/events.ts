@@ -24,10 +24,15 @@ export async function emit(ctx: Ctx, ev: RecordEvent): Promise<boolean> {
 }
 
 // ---------- small per-process caches of set-up data that is read on every save ----------
-const store = new Map<string, any>();
+// A change made here is seen at once (forget); one made through another copy of the server, after KEEP_MS at the latest.
+const KEEP_MS = 10_000;
+const store = new Map<string, { value: any; at: number }>();
 export async function cached<T>(key: string, load: () => Promise<T>): Promise<T> {
-  if (!store.has(key)) store.set(key, await load());
-  return store.get(key);
+  const have = store.get(key);
+  if (have && Math.abs(Date.now() - have.at) < KEEP_MS) return have.value;
+  const value = await load();
+  store.set(key, { value, at: Date.now() });
+  return value;
 }
 export const forget = (key?: string) => { if (key) store.delete(key); else store.clear(); };
 export type { Db };
