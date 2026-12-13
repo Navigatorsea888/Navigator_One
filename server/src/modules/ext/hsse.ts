@@ -8,7 +8,7 @@ import { audit, createRecord } from '../../core/crud.ts';
 import { bad, conflict, forbidden, notFound } from '../../core/errors.ts';
 import { putFile } from '../../core/files.ts';
 import { entity, type Ctx } from '../../core/meta.ts';
-import { addDaily, addDemoSeed, addEnsure, addNav, addRoutes, addTones } from '../../core/registry.ts';
+import { addDaily, addDemoSeed, addEnsure, addFinal, addNav, addRoutes, addTones } from '../../core/registry.ts';
 import { level, settings } from '../../services/ext/hsse-lib.ts';
 import { actionAlerts, reportIncident } from '../../services/ext/hsse-incidents.ts';
 import { documentAlerts } from '../../services/ext/hsse-docs.ts';
@@ -55,6 +55,8 @@ addEnsure('hsse', async (db) => {
     `UPDATE shipment SET hsse_ra_status = CASE WHEN cargo_type IN ('ODC / Out of Gauge', 'Project Cargo') OR coalesce(heaviest_piece_kg, 0) >= $1 THEN 'Risk Assessment Required' ELSE 'Not Required' END WHERE hsse_ra_status IS NULL`, [s.heavy_lift_kg]);
   await db.query(`UPDATE organization SET hsse_status = 'Not Assessed' WHERE hsse_status IS NULL`);
   await db.query(`UPDATE vehicle SET hsse_fit_status = 'Not Inspected' WHERE hsse_fit_status IS NULL`);
+});
+addFinal(() => {
   // the vehicle form: one plain form shows every field; once another module gives it sections, the HSSE fields get their own
   const vehicle = entity('vehicle');
   if (vehicle.sections?.length && !vehicle.sections.some((x) => x.fields.includes(VEHICLE_SECTION.fields[0]))) vehicle.sections.push({ ...VEHICLE_SECTION, fields: [...VEHICLE_SECTION.fields] });

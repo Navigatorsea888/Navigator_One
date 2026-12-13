@@ -13,7 +13,7 @@ import { allBooks, defaultBooks } from '../../core/books.ts';
 import { createRecord, getRecord, updateRecord } from '../../core/crud.ts';
 import { today } from '../../core/errors.ts';
 import { entity, hasEntity, type Ctx } from '../../core/meta.ts';
-import { addDemoSeed, addEnsure, addNav } from '../../core/registry.ts';
+import { addDemoSeed, addEnsure, addFinal, addNav } from '../../core/registry.ts';
 import { STANDARD_TEMPLATES } from '../../services/ext/hr-recruit.ts';
 import { SELF } from '../../services/ext/hr-self.ts';
 
@@ -22,12 +22,13 @@ addNav('HR', [
   ['Job Requisitions', '/e/hr_requisition', 'hr_requisition'], ['Recruitment Board', '/board/hr_recruitment', '@hr'], ['Onboarding', '/e/hr_onboarding', 'hr_onboarding'], ['Personnel Orders', '/e/hr_order', 'hr_order'],
 ]);
 
-addEnsure('hr', async (db) => {
+addFinal(() => {
   // a field another department adds to the employee record after us still belongs on the form
   const e = entity('employee'), placed = new Set((e.sections ?? []).flatMap((s) => s.fields));
   const loose = e.fields.filter((f) => !placed.has(f.name) && !f.hidden && !f.secret).map((f) => f.name);
   if (e.sections?.length && loose.length) e.sections[0].fields.push(...loose);
-
+});
+addEnsure('hr', async (db) => {
   // once, on the first start with this module: self-service for every staff role, and the standard onboarding checklists
   if (await db.one(`INSERT INTO sequences (key, value) VALUES ('setup:hr', 1) ON CONFLICT (key) DO NOTHING RETURNING key`)) {
     await db.query(

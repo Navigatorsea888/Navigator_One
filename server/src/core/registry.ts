@@ -51,6 +51,11 @@ const ensures: { name: string; run: Ensure }[] = [];
 export const addEnsure = (name: string, run: Ensure) => { ensures.push({ name, run }); };
 export async function runEnsures(db: Db) { for (const e of ensures) await e.run(db); }
 
+// ---------- finishing touches in memory, once every module is loaded (each starting copy of the server does these) ----------
+const finals: (() => void)[] = [];
+export const addFinal = (run: () => void) => { finals.push(run); };
+export function runFinals() { for (const f of finals.splice(0)) f(); }
+
 // ---------- demo data ----------
 export interface DemoKit {
   mk(key: string, data: any): Promise<any>;

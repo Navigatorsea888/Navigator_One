@@ -30,21 +30,23 @@ const prepare = async () => {
     if (process.env.SEED_DEMO !== 'false') { await seedDemo(db); console.log('Demo data loaded (start with SEED_DEMO=false on an empty database to skip it).'); }
   }
 };
-// Copies of the server may start at the same moment on a hosted platform. The first one with a new program brings the
-// database up to date while the others wait; after that a starting copy finds the mark and opens at once.
-if (db.kind === 'postgres') {
-  const mark = programMark(process.env.TZ);
-  const ready = async () => { if ((await preparedBy(db)) !== mark) return false; await runEnsures(db); return true; };
-  if (!(await ready().catch(() => false))) await alone(db, async () => { if (await ready().catch(() => false)) return; await prepare(); await markPrepared(db, mark); });
-} else await prepare();
 const housekeeping = async () => {
   try { await purgeSessions(db); await expireQuotations({ db, user: SYSTEM_USER, system: true }); await expireContracts({ db, user: SYSTEM_USER, system: true }); await runDailyRules(db); await runDailyJobs({ db, user: SYSTEM_USER, system: true }); } catch (e) { console.error('housekeeping failed', e); }
 };
-if (!config.cronSecret) await alone(db, housekeeping); // with CRON_SECRET the host starts this work, and a new copy of the server opens sooner
-setInterval(() => { alone(db, housekeeping).catch((e) => console.error('housekeeping failed', e)); }, 60 * 60 * 1000).unref();
-// emails, text messages and webhook calls wait in the outbox and are sent from here
-setInterval(() => { deliverQueued(db).catch((e) => console.error('outbox delivery failed', e)); }, 20_000).unref();
 
+// The door opens first and visitors wait behind it: a hosting platform gives up on a server that is silent for long,
+// and starts more of them when several visitors come at once.
+let open!: () => void;
+const ready = new Promise<void>((r) => { open = r; });
+const app = await buildApp(db, { ready, logger: process.env.LOG_REQUESTS === 'true', jobs: async () => { await alone(db, async () => { await runEnsures(db); await housekeeping(); }); await deliverQueued(db); } });
+await app.listen({ port: config.port, host: config.host });
+
+// Copies of the server may start at the same moment there. The first one with a new program brings the database up to
+// date while the others wait; after that a starting copy finds the mark and has nothing to do.
+if (db.kind === 'postgres') {
+  const mark = programMark(process.env.TZ);
+  if ((await preparedBy(db)) !== mark) await alone(db, async () => { if ((await preparedBy(db)) !== mark) { await prepare(); await markPrepared(db, mark); } });
+} else await prepare();
 // The demo logins share a published password. Never serve them to a network.
 const loopback = ['127.0.0.1', 'localhost', '::1'].includes(config.host);
 const weak = (await db.query(`SELECT email, password_hash FROM users WHERE active ORDER BY id LIMIT 200`)).rows.filter((u) => verifyPassword(DEFAULT_PASSWORD, u.password_hash)).map((u) => u.email);
@@ -65,10 +67,15 @@ try {
   if (!fold?.ok) console.warn('WARNING: this database does not ignore letter case outside the Latin alphabet (it was created with the "C" locale or a non-Unicode encoding). Searches for Cyrillic text will be case-sensitive. Create the database with ENCODING UTF8 and a Unicode locale (for example en_US.UTF-8 or an ICU locale).');
 } catch { /* a check only */ }
 
-const app = await buildApp(db, { logger: process.env.LOG_REQUESTS === 'true', jobs: async () => { await alone(db, housekeeping); await deliverQueued(db); } });
-await app.listen({ port: config.port, host: config.host });
+if (!config.cronSecret) await alone(db, housekeeping); // with CRON_SECRET the host starts this work, and a new copy of the server opens sooner
+open();
 console.log(`${APP_NAME} listening on http://${config.host}:${config.port} (${db.kind}, started in ${Date.now() - started} ms)`);
 
-const stop = async () => { await app.close(); await db.close(); process.exit(0); };
+const timers = [
+  setInterval(() => { alone(db, housekeeping).catch((e) => console.error('housekeeping failed', e)); }, 60 * 60 * 1000),
+  // emails, text messages and webhook calls wait in the outbox and are sent from here
+  setInterval(() => { deliverQueued(db).catch((e) => console.error('outbox delivery failed', e)); }, 20_000),
+];
+const stop = async () => { timers.forEach(clearInterval); await app.close(); await db.close(); process.exit(0); };
 process.on('SIGINT', stop);
 process.on('SIGTERM', stop);

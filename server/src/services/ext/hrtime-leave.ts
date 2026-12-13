@@ -4,7 +4,7 @@
 import { createRecord, getRecord, patch, updateRecord } from '../../core/crud.ts';
 import { bad, conflict, n, r4 } from '../../core/errors.ts';
 import { F, act, addHooks, asSystem, child, defineEntity, entity, extend, type Ctx } from '../../core/meta.ts';
-import { addBoard, addEnsure } from '../../core/registry.ts';
+import { addBoard, addEnsure, addFinal } from '../../core/registry.ts';
 import type { Db } from '../../db/adapter.ts';
 import { box, date, esc, grid, page, qty, registerDocument, table } from '../../print/documents.ts';
 import { REPORTS } from '../reports.ts';
@@ -182,7 +182,7 @@ extend('leave_request', {
   sections: [{ title: 'Leave Balance and Country Rules', tab: 'General', fields: ['hrt_leave_type_id', 'hrt_days', 'hrt_balance_after'] }],
 });
 // a field another department adds to the leave request after this file is loaded still belongs on the form
-addEnsure('hr time: leave request form', async () => {
+addFinal(() => {
   const placed = new Set((leave.sections ?? []).flatMap((x) => x.fields));
   const loose = leave.fields.filter((f) => !placed.has(f.name) && !f.hidden && !f.secret).map((f) => f.name);
   if (leave.sections?.length && loose.length) leave.sections[0].fields.push(...loose);
